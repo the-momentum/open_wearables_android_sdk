@@ -46,7 +46,7 @@ data class UnifiedRecord(
     val zoneOffset: String?,
     val source: UnifiedSource,
     val value: Double,
-    /** Null for category records that have no physical unit. */
+    /** Null for category records that have no physical unit, and for a food parent. */
     val unit: String?,
     val parentId: String?,
     val metadata: Map<String, Any?>?

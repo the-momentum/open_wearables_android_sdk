@@ -1206,6 +1206,7 @@ class SyncManager(
         "flightsClimbed" -> "FLOORS_CLIMBED"
         "distanceWalkingRunning", "distanceCycling" -> "DISTANCE"
         "water", "dietaryWater" -> "HYDRATION"
+        in NutritionPayload.trackedTypeIds -> "NUTRITION"
         "vo2Max" -> "VO2_MAX"
         "respiratoryRate" -> "RESPIRATORY_RATE"
         "workout" -> "WORKOUT"
