@@ -49,6 +49,14 @@ interface HealthDataProvider {
     suspend fun requestAuthorization(typeIds: List<String>): Boolean
 
     /**
+     * Return the subset of [typeIds] whose read permission is granted right now.
+     * Never shows permission UI and does not change the tracked set.
+     * Empty when the store is not available. A failure to reach the store is
+     * thrown, so callers do not mistake it for "nothing granted".
+     */
+    suspend fun getGrantedTypes(typeIds: List<String>): List<String>
+
+    /**
      * Read data for a single type and return it in unified format.
      *
      * @param typeId       Flutter-side type identifier (e.g. `"heartRate"`)
