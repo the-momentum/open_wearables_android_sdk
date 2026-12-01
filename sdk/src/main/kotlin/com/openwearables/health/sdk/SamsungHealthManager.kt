@@ -278,6 +278,19 @@ class SamsungHealthManager(
         return null
     }
 
+    override suspend fun getGrantedTypes(typeIds: List<String>): List<String> {
+        if (healthDataStore == null && !connect()) return emptyList()
+        val store = healthDataStore ?: return emptyList()
+        val permissionByType = typeIds.mapNotNull { id ->
+            mapToDataType(id)?.let { id to Permission.of(it, AccessType.READ) }
+        }
+        if (permissionByType.isEmpty()) return emptyList()
+        return withContext(dispatchers.main) {
+            val granted = store.getGrantedPermissions(permissionByType.map { it.second }.toSet())
+            permissionByType.filter { it.second in granted }.map { it.first }
+        }
+    }
+
     override suspend fun requestAuthorization(typeIds: List<String>): Boolean {
         rememberTrackedTypes(typeIds)
         val dataTypes = typeIds.mapNotNull { mapToDataType(it) }.toSet()

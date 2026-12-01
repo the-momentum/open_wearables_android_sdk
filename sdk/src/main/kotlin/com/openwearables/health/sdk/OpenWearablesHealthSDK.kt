@@ -454,6 +454,17 @@ class OpenWearablesHealthSDK private constructor(
         return true
     }
 
+    /**
+     * Returns the subset of [types] whose read permission is granted right now.
+     * Never shows permission UI and does not change the tracked types.
+     * Empty when the health store is not available on this device. A failure
+     * to reach the store is thrown, not reported as "nothing granted".
+     */
+    suspend fun getGrantedTypes(types: List<String>): List<String> {
+        val provider = activeProvider ?: resolveProvider(secureStorage.getProvider())
+        return provider.getGrantedTypes(types)
+    }
+
     // -----------------------------------------------------------------------
     // Sync
     // -----------------------------------------------------------------------
