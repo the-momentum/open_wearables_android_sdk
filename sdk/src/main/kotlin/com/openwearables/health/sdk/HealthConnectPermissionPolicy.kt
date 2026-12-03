@@ -32,6 +32,18 @@ internal object HealthConnectPermissionPolicy {
         if (historySupported) add(HISTORY)
     } - granted
 
+    /**
+     * The subset of [typeIds] whose read permission is in [granted], in the
+     * order given. Ids with no Health Connect record are left out.
+     */
+    fun grantedTypeIds(
+        typeIds: List<String>,
+        granted: Set<String>,
+        readPermissionFor: (String) -> String?,
+    ): List<String> = typeIds.filter { id ->
+        readPermissionFor(id)?.let { it in granted } ?: false
+    }
+
     fun isInstantCancel(granted: Set<String>, elapsedMs: Long): Boolean =
         granted.isEmpty() && elapsedMs < INSTANT_CANCEL_MS
 

@@ -302,6 +302,15 @@ class HealthConnectManager(
         }
     }
 
+    override suspend fun getGrantedTypes(typeIds: List<String>): List<String> {
+        if (client == null && !connect()) return emptyList()
+        val hcClient = client ?: return emptyList()
+        val granted = hcClient.permissionController.getGrantedPermissions()
+        return HealthConnectPermissionPolicy.grantedTypeIds(typeIds, granted) { id ->
+            mapToRecordClass(id)?.let { HealthPermission.getReadPermission(it) }
+        }
+    }
+
     /**
      * Data permissions and the background/history permissions cannot share one
      * request on Android 14+. The platform returns every toggle as denied and

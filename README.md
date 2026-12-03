@@ -204,6 +204,15 @@ val authorized = sdk.requestAuthorization(
 )
 ```
 
+### Check Granted Types
+
+`requestAuthorization` returns `true` when at least one type was granted. To see which ones, or to notice that the user turned a type off later in the health app's settings, ask without showing any permission screen:
+
+```kotlin
+val granted = sdk.getGrantedTypes(listOf("steps", "heartRate", "sleep"))
+// e.g. ["steps", "heartRate"]
+```
+
 ### Start Background Sync
 
 ```kotlin

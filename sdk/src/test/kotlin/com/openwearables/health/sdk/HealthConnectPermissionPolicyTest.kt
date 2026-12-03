@@ -10,6 +10,43 @@ import kotlin.test.assertTrue
 
 class HealthConnectPermissionPolicyTest {
 
+    private val readPermissions = mapOf(
+        "steps" to "READ_STEPS",
+        "heartRate" to "READ_HEART_RATE",
+        "sleep" to "READ_SLEEP",
+        "distanceWalkingRunning" to "READ_DISTANCE",
+        "distanceCycling" to "READ_DISTANCE",
+    )
+
+    private fun grantedTypeIds(typeIds: List<String>, granted: Set<String>): List<String> =
+        HealthConnectPermissionPolicy.grantedTypeIds(typeIds, granted) { readPermissions[it] }
+
+    @Test
+    fun grantedTypeIdsKeepsOnlyTypesTheUserGranted() {
+        assertEquals(
+            listOf("steps", "heartRate"),
+            grantedTypeIds(listOf("steps", "heartRate", "sleep"), setOf("READ_STEPS", "READ_HEART_RATE")),
+        )
+    }
+
+    @Test
+    fun grantedTypeIdsIsEmptyWhenNothingIsGranted() {
+        assertEquals(emptyList(), grantedTypeIds(listOf("steps", "heartRate", "sleep"), emptySet()))
+    }
+
+    @Test
+    fun grantedTypeIdsLeavesOutTypesWithNoHealthConnectRecord() {
+        assertEquals(listOf("steps"), grantedTypeIds(listOf("steps", "unknownType"), setOf("READ_STEPS")))
+    }
+
+    @Test
+    fun grantedTypeIdsReportsEveryIdThatSharesAGrantedRecord() {
+        assertEquals(
+            listOf("distanceWalkingRunning", "distanceCycling"),
+            grantedTypeIds(listOf("distanceWalkingRunning", "distanceCycling"), setOf("READ_DISTANCE")),
+        )
+    }
+
     @Test
     fun requestsBothOptionalPermissionsWhenSupportedAndMissing() {
         assertEquals(
