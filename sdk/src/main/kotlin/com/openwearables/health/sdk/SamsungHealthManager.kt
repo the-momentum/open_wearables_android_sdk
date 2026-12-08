@@ -769,15 +769,7 @@ class SamsungHealthManager(
                 val spo2 = (raw.fields["OXYGEN_SATURATION"] as? Number)?.toDouble() ?: return null
                 listOf(UnifiedRecord(raw.uid, "OXYGEN_SATURATION", startDate, endDate, zoneOffset, source, spo2, "%", null, null))
             }
-            "bloodGlucose" -> {
-                val mgDl = (raw.fields["LEVEL"] as? Number)?.toDouble() ?: return null
-                val mmol = Math.round(mgDl / 18.0182 * 100.0) / 100.0
-                val meta = mutableMapOf<String, Any?>()
-                raw.fields["MEAL_STATUS"]?.let { meta["mealStatus"] = it.toString() }
-                raw.fields["MEASUREMENT_TYPE"]?.let { meta["measurementType"] = it.toString() }
-                raw.fields["SAMPLE_SOURCE_TYPE"]?.let { meta["sampleSourceType"] = it.toString() }
-                listOf(UnifiedRecord(raw.uid, "BLOOD_GLUCOSE", startDate, endDate, zoneOffset, source, mmol, "mmol/L", null, meta.ifEmpty { null }))
-            }
+            "bloodGlucose" -> convertSamsungBloodGlucose(raw, startDate, endDate, zoneOffset, source)
             "bloodPressure", "bloodPressureSystolic", "bloodPressureDiastolic" -> {
                 val results = mutableListOf<UnifiedRecord>()
                 (raw.fields["SYSTOLIC"] as? Number)?.let {
@@ -1322,10 +1314,29 @@ class SamsungHealthManager(
 
     private fun extractBloodGlucoseFields(dp: HealthDataPoint): Map<String, Any?> {
         val fields = mutableMapOf<String, Any?>()
-        getFieldValue<Float>(DataTypes.BLOOD_GLUCOSE, "LEVEL", dp)?.let { fields["LEVEL"] = it }
-        getFieldValue<Any>(DataTypes.BLOOD_GLUCOSE, "MEAL_STATUS", dp)?.let { fields["MEAL_STATUS"] = if (it is Enum<*>) it.name else it.toString() }
-        getFieldValue<Any>(DataTypes.BLOOD_GLUCOSE, "MEASUREMENT_TYPE", dp)?.let { fields["MEASUREMENT_TYPE"] = if (it is Enum<*>) it.name else it.toString() }
-        getFieldValue<Any>(DataTypes.BLOOD_GLUCOSE, "SAMPLE_SOURCE_TYPE", dp)?.let { fields["SAMPLE_SOURCE_TYPE"] = if (it is Enum<*>) it.name else it.toString() }
+        try {
+            dp.getValue(DataType.BloodGlucoseType.GLUCOSE_LEVEL)?.let { fields["GLUCOSE_LEVEL"] = it }
+        } catch (_: Exception) {}
+        try {
+            val series = dp.getValue(DataType.BloodGlucoseType.SERIES_DATA)
+            if (!series.isNullOrEmpty()) {
+                fields["SERIES_DATA"] = series.map { entry ->
+                    mapOf(
+                        "glucose" to entry.glucose.toDouble(),
+                        "timestampMs" to entry.timestamp.toEpochMilli()
+                    )
+                }
+            }
+        } catch (_: Exception) {}
+        try {
+            dp.getValue(DataType.BloodGlucoseType.MEAL_STATUS)?.let { fields["MEAL_STATUS"] = it.name }
+        } catch (_: Exception) {}
+        try {
+            dp.getValue(DataType.BloodGlucoseType.MEASUREMENT_TYPE)?.let { fields["MEASUREMENT_TYPE"] = it.name }
+        } catch (_: Exception) {}
+        try {
+            dp.getValue(DataType.BloodGlucoseType.SAMPLE_SOURCE_TYPE)?.let { fields["SAMPLE_SOURCE_TYPE"] = it.name }
+        } catch (_: Exception) {}
         return fields
     }
 
@@ -1486,3 +1497,73 @@ private data class CachedSamsungDevice(
     val device: Device,
     val group: DeviceGroup,
 )
+
+/**
+ * Converts a Samsung Health [DataTypes.BLOOD_GLUCOSE] record into unified `BLOOD_GLUCOSE` samples.
+ *
+ * Samsung Health Data SDK reports glucose in `mmol/L` (SI unit) on both
+ * [DataType.BloodGlucoseType.GLUCOSE_LEVEL] (discrete readings) and
+ * [DataType.BloodGlucoseType.SERIES_DATA] (CGM series entries).
+ * When `SERIES_DATA` contains valid entries, each entry is emitted at its own
+ * timestamp with `parentId = raw.uid` to avoid duplicating a summary reading.
+ */
+internal fun convertSamsungBloodGlucose(
+    raw: HealthDataRecord,
+    startDate: String,
+    endDate: String,
+    zoneOffset: String?,
+    source: UnifiedSource,
+): List<UnifiedRecord>? {
+    val meta = mutableMapOf<String, Any?>()
+    raw.fields["MEAL_STATUS"]?.let { meta["mealStatus"] = it.toString() }
+    raw.fields["MEASUREMENT_TYPE"]?.let { meta["measurementType"] = it.toString() }
+    raw.fields["SAMPLE_SOURCE_TYPE"]?.let { meta["sampleSourceType"] = it.toString() }
+    val metadata = meta.ifEmpty { null }
+
+    fun roundMmol(value: Double): Double? {
+        if (!value.isFinite() || value <= 0.0) return null
+        return Math.round(value * 100.0) / 100.0
+    }
+
+    val series = raw.fields["SERIES_DATA"] as? List<*>
+    if (!series.isNullOrEmpty()) {
+        val results = mutableListOf<UnifiedRecord>()
+        for (item in series) {
+            val map = item as? Map<*, *> ?: continue
+            val mmol = (map["glucose"] as? Number)?.toDouble()?.let(::roundMmol) ?: continue
+            val tsMs = (map["timestampMs"] as? Number)?.toLong() ?: raw.startTime
+            val ts = UnifiedTimestamp.fromEpochMs(tsMs)
+            results.add(
+                UnifiedRecord(
+                    id = "${raw.uid}-$tsMs",
+                    type = "BLOOD_GLUCOSE",
+                    startDate = ts,
+                    endDate = ts,
+                    zoneOffset = zoneOffset,
+                    source = source,
+                    value = mmol,
+                    unit = "mmol/L",
+                    parentId = raw.uid,
+                    metadata = metadata,
+                )
+            )
+        }
+        if (results.isNotEmpty()) return results
+    }
+
+    val mmol = (raw.fields["GLUCOSE_LEVEL"] as? Number)?.toDouble()?.let(::roundMmol) ?: return null
+    return listOf(
+        UnifiedRecord(
+            id = raw.uid,
+            type = "BLOOD_GLUCOSE",
+            startDate = startDate,
+            endDate = endDate,
+            zoneOffset = zoneOffset,
+            source = source,
+            value = mmol,
+            unit = "mmol/L",
+            parentId = null,
+            metadata = metadata,
+        )
+    )
+}

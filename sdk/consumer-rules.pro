@@ -7,3 +7,8 @@
 # resolves an older Room.
 -keep class * extends androidx.room.RoomDatabase { <init>(); }
 -keep class androidx.room.Room { *; }
+
+# SamsungHealthManager accesses Samsung Health Data SDK fields and getValue()
+# reflectively (getFieldValue). Keep the SDK package intact under R8 so release
+# builds do not rename or strip field constants.
+-keep class com.samsung.android.sdk.health.** { *; }
