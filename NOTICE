@@ -14,4 +14,7 @@ with Samsung's terms.
 
 The samsung-health-stub module declares only the names and signatures of the
 Samsung Health Data SDK API that this SDK calls, so the SDK can be compiled
-without Samsung's binary. It contains no Samsung code and is not published.
+without Samsung's binary. These declarations match Samsung's public API
+reference (https://developer.samsung.com/health/data/api-reference/index.html,
+checked on 2026-12-15); members and supertypes this SDK does not need are left
+out. The module contains no Samsung code and is not published.

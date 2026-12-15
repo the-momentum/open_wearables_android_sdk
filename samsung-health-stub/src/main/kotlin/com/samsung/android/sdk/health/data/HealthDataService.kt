@@ -25,7 +25,7 @@ interface HealthDataStore {
     suspend fun getGrantedPermissions(permissions: Set<Permission>): Set<Permission>
     suspend fun requestPermissions(permissions: Set<Permission>, activity: Activity): Set<Permission>
     suspend fun <T : DataPoint> readData(request: ReadDataRequest<T>): DataResponse<T>
-    suspend fun <T> aggregateData(request: AggregateRequest<T>): DataResponse<AggregatedData<T>>
+    suspend fun <T : Any> aggregateData(request: AggregateRequest<T>): DataResponse<AggregatedData<T>>
     suspend fun <T : DataPoint> readChanges(request: ChangedDataRequest<T>): DataResponse<Change<T>>
     fun getDeviceManager(): DeviceManager
 }

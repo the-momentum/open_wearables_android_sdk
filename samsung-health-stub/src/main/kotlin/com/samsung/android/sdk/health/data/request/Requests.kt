@@ -66,12 +66,12 @@ class LocalTimeFilter private constructor() {
 
 class ReadDataRequest<T : DataPoint> private constructor()
 
-class AggregateRequest<T> private constructor()
+class AggregateRequest<T : Any> private constructor()
 
 class ChangedDataRequest<T : DataPoint> private constructor() {
     class BasicBuilder<T : DataPoint> private constructor() {
         fun setPageSize(pageSize: Int): BasicBuilder<T> = stub()
-        fun setPageToken(pageToken: String): BasicBuilder<T> = stub()
+        fun setPageToken(pageToken: String?): BasicBuilder<T> = stub()
         fun setChangeTimeFilter(changeTimeFilter: InstantTimeFilter): BasicBuilder<T> = stub()
         fun build(): ChangedDataRequest<T> = stub()
     }
