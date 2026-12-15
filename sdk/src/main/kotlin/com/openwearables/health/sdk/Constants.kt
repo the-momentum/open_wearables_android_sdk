@@ -27,6 +27,8 @@ object SyncDefaults {
      * that happened after the previous token and before remint.
      */
     const val CHANGE_CATCHUP_MS = 30L * 24 * 60 * 60 * 1000
+    /** Re-sent at both ends of what the server already holds, for records written late. */
+    const val RESTORE_OVERLAP_MS = 2L * 24 * 60 * 60 * 1000
     const val WORK_NAME_PERIODIC = "health_sync_periodic"
     const val WORK_NAME_EXPEDITED = "health_sync_expedited"
     const val SDK_VERSION = "0.13.3"

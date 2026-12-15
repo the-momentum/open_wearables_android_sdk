@@ -313,8 +313,8 @@ class OpenWearablesHealthSDK private constructor(
     // -----------------------------------------------------------------------
 
     /**
-     * Store credentials and reset anchors. Every sign-in starts a full export.
-     * Filling gaps from a backend sync status will replace this later.
+     * Store credentials and reset anchors. Every sign-in starts a full export, which
+     * skips what the backend's sync status says it already holds.
      */
     suspend fun signIn(userId: String, accessToken: String?, refreshToken: String?, apiKey: String?) {
         val hasTokens = accessToken != null && refreshToken != null
@@ -489,7 +489,7 @@ class OpenWearablesHealthSDK private constructor(
 
     fun resetAnchors() {
         val sm = ensureSyncManager()
-        sm.resetAnchors()
+        sm.resetAnchors(forceFullExport = true)
         sm.clearSyncSession()
         logMessage("Anchors reset")
 
