@@ -163,6 +163,13 @@ data class UnifiedHealthData(
         workouts = workouts.filter { it.startDate >= floorIso },
         sleep = sleep.filter { it.startDate >= floorIso },
     )
+
+    /** Drops what starts in `[fromIso, untilIso)`. */
+    fun filterOutside(fromIso: String, untilIso: String): UnifiedHealthData = UnifiedHealthData(
+        records = records.filter { it.startDate < fromIso || it.startDate >= untilIso },
+        workouts = workouts.filter { it.startDate < fromIso || it.startDate >= untilIso },
+        sleep = sleep.filter { it.startDate < fromIso || it.startDate >= untilIso },
+    )
 }
 
 data class ProviderReadResult(

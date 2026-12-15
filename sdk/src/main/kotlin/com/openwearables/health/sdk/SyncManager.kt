@@ -53,7 +53,8 @@ data class SyncState(
     var typeProgress: MutableMap<String, TypeSyncProgress> = mutableMapOf(),
     var totalSentCount: Int = 0,
     var completedTypes: MutableSet<String> = mutableSetOf(),
-    var currentTypeIndex: Int = 0
+    var currentTypeIndex: Int = 0,
+    val restoreWindows: Map<String, RestoreWindow> = emptyMap(),
 ) {
     val hasProgress: Boolean
         get() = totalSentCount > 0 || completedTypes.isNotEmpty()
@@ -146,6 +147,7 @@ class SyncManager(
 
     private var fullSyncStartTime: Long? = null
     private var currentLogsEndpoint: String? = null
+    private var restoreWindows: Map<String, RestoreWindow> = emptyMap()
 
     var syncIntervalMinutes: Long = SyncDefaults.SYNC_INTERVAL_MINUTES
         set(value) {
@@ -334,10 +336,12 @@ class SyncManager(
                 effectiveFullExport = fullExport || !hasCompletedInitialSync()
                 val mode = if (effectiveFullExport) "full export" else "incremental"
                 logger("Sync: starting ($mode, ${trackedTypes.size} types, ${healthProvider.providerName}, $floorLabel)")
+                // A requested full export (resetAnchors) re-sends everything.
+                val windows = if (effectiveFullExport && !fullExport) fetchRestoreWindows(host, userId, trackedTypes) else emptyMap()
                 stateMutex.withLock {
                     inMemoryState = SyncState(
                         userKey = userKey(), fullExport = effectiveFullExport,
-                        createdAt = System.currentTimeMillis()
+                        createdAt = System.currentTimeMillis(), restoreWindows = windows,
                     )
                     persistStateToDisk()
                 }
@@ -415,6 +419,7 @@ class SyncManager(
 
         stateMutex.withLock {
             val state = inMemoryState
+            restoreWindows = if (fullExport) state?.restoreWindows.orEmpty() else emptyMap()
             if (state != null) {
                 completedTypes.addAll(state.completedTypes)
                 for ((id, progress) in state.typeProgress) {
@@ -723,7 +728,10 @@ class SyncManager(
         limit: Int
     ): FetchResult {
         val floor = syncStartTimestamp()
-        val floorIso = floor?.let { UnifiedTimestamp.fromEpochMs(it) }
+        // Above the span the server already holds: stop at its top, then go on from its bottom.
+        val held = restoreWindows[type]?.takeIf { olderThan == null || olderThan > it.heldUntil }
+        val stopAt = if (held != null) maxOf(held.heldUntil, floor ?: Long.MIN_VALUE) else floor
+        val resumeAt = held?.heldFrom?.takeIf { floor == null || it > floor }
 
         logger("  $type: querying (newest first, limit=$limit${olderThan?.let { ", olderThan=${java.time.Instant.ofEpochMilli(it)}" } ?: ""})...")
 
@@ -739,18 +747,33 @@ class SyncManager(
             return FetchResult(type = type, isDone = true)
         }
 
-        val reachedFloor = floor != null && result.minTimestamp != null && result.minTimestamp <= floor
-        val isLastChunk = result.exhaustive || result.data.totalCount < limit || reachedFloor
+        val reachedFloor = stopAt != null && result.minTimestamp != null && result.minTimestamp <= stopAt
+        val exhausted = result.exhaustive || result.data.totalCount < limit
+        // An exhaustive read already holds what lies below the span; otherwise page on from there.
+        val jumpTo = resumeAt?.takeIf { reachedFloor && !exhausted }
+        val isLastChunk = exhausted || (reachedFloor && jumpTo == null)
 
-        val data = if (reachedFloor && floorIso != null) result.data.filterSince(floorIso) else result.data
-
-        if (data.isEmpty) {
-            logger("  $type: all data within range sent")
-            return FetchResult(type = type, isDone = true)
+        val data = when {
+            !reachedFloor || stopAt == null -> result.data
+            exhausted && resumeAt != null -> result.data
+                .filterOutside(UnifiedTimestamp.fromEpochMs(resumeAt), UnifiedTimestamp.fromEpochMs(stopAt))
+                .let { kept -> floor?.let { kept.filterSince(UnifiedTimestamp.fromEpochMs(it)) } ?: kept }
+            else -> result.data.filterSince(UnifiedTimestamp.fromEpochMs(stopAt))
         }
 
+        // Kept even when nothing is sent: a timestamp anchor left unset re-reads the whole history.
         val anchorTs = if (olderThan == null) result.maxTimestamp else null
-        val nextOlderThan = if (isLastChunk) null else result.minTimestamp
+        if (jumpTo != null) {
+            logger("  $type: on the server until ${java.time.Instant.ofEpochMilli(stopAt!!)}, going on from ${java.time.Instant.ofEpochMilli(jumpTo)}")
+        }
+
+        if (data.isEmpty) {
+            if (jumpTo != null) return FetchResult(type = type, nextCursor = jumpTo, anchorTimestamp = anchorTs)
+            logger("  $type: all data within range sent")
+            return FetchResult(type = type, anchorTimestamp = anchorTs, isDone = true)
+        }
+
+        val nextOlderThan = if (isLastChunk) null else jumpTo ?: result.minTimestamp
 
         logger("  $type: ${data.totalCount} samples (newest first)")
 
@@ -1332,6 +1355,36 @@ class SyncManager(
             logger("Sync log error: ${e.message}")
         }
     }
+
+    // MARK: - Restore from Sync Status
+
+    /**
+     * What the server already holds per tracked type, so an export after sign-in skips it.
+     * Empty on any failure: the export then sends everything, as before.
+     */
+    private suspend fun fetchRestoreWindows(host: String, userId: String, types: List<String>): Map<String, RestoreWindow> =
+        withContext(dispatchers.io) {
+            try {
+                val h = if (host.endsWith("/")) host.dropLast(1) else host
+                val requestBuilder = Request.Builder()
+                    .url("$h/api/v1/sdk/users/$userId/sync/status?provider=${healthProvider.providerId}")
+                    .get()
+                applyAuth(requestBuilder)
+                val body = httpClient.newCall(requestBuilder.build()).execute().use { response ->
+                    if (!response.isSuccessful) {
+                        logger("Sync status: HTTP ${response.code}, exporting everything")
+                        return@withContext emptyMap()
+                    }
+                    response.body?.string()
+                } ?: return@withContext emptyMap()
+                val windows = SyncRestore.windows(body, types, SyncDefaults.RESTORE_OVERLAP_MS)
+                logger("Sync status: ${windows.size}/${types.size} types already on the server, skipping what it holds")
+                windows
+            } catch (e: Exception) {
+                logger("Sync status failed (${e.message}), exporting everything")
+                emptyMap()
+            }
+        }
 
     // MARK: - Sync Endpoint
 
