@@ -489,7 +489,7 @@ class OpenWearablesHealthSDK private constructor(
 
     fun resetAnchors() {
         val sm = ensureSyncManager()
-        sm.resetAnchors()
+        sm.resetAnchors(forceFullExport = true)
         sm.clearSyncSession()
         logMessage("Anchors reset")
 

@@ -57,7 +57,8 @@ data class SyncState(
     val restoreWindows: Map<String, RestoreWindow> = emptyMap(),
 ) {
     val hasProgress: Boolean
-        get() = totalSentCount > 0 || completedTypes.isNotEmpty()
+        get() = totalSentCount > 0 || completedTypes.isNotEmpty() ||
+            typeProgress.values.any { it.pendingOlderThan != null }
 }
 
 /**
@@ -336,8 +337,11 @@ class SyncManager(
                 effectiveFullExport = fullExport || !hasCompletedInitialSync()
                 val mode = if (effectiveFullExport) "full export" else "incremental"
                 logger("Sync: starting ($mode, ${trackedTypes.size} types, ${healthProvider.providerName}, $floorLabel)")
-                // A requested full export (resetAnchors) re-sends everything.
-                val windows = if (effectiveFullExport && !fullExport) fetchRestoreWindows(host, userId, trackedTypes) else emptyMap()
+                // A requested full export (resetAnchors) re-sends everything. A custom upload
+                // destination may hold less than the status read from `host` says.
+                val restore = effectiveFullExport && !fullExport && customSyncUrl == null &&
+                    !syncPrefs.getBoolean(forceFullKey(), false)
+                val windows = if (restore) fetchRestoreWindows(host, userId, trackedTypes) else emptyMap()
                 stateMutex.withLock {
                     inMemoryState = SyncState(
                         userKey = userKey(), fullExport = effectiveFullExport,
@@ -1437,7 +1441,8 @@ class SyncManager(
         syncPrefs.edit().putString(StorageKeys.KEY_CHANGE_TOKENS, json.encodeToString(current)).apply()
     }
 
-    fun resetAnchors() {
+    /** @param forceFullExport the next export re-sends everything, skipping nothing the server holds. */
+    fun resetAnchors(forceFullExport: Boolean = false) {
         runBlocking {
             stateMutex.withLock {
                 syncEpoch.incrementAndGet()
@@ -1445,6 +1450,7 @@ class SyncManager(
                     .remove(StorageKeys.KEY_ANCHORS)
                     .remove(StorageKeys.KEY_CHANGE_TOKENS)
                     .putBoolean(fullDoneKey(), false)
+                    .putBoolean(forceFullKey(), forceFullExport)
                     .commit()
                 clearSyncSessionInternal()
             }
@@ -1453,12 +1459,13 @@ class SyncManager(
     }
 
     private fun fullDoneKey(): String = "fullDone.${userKey()}"
+    private fun forceFullKey(): String = "forceFull.${userKey()}"
     fun hasCompletedInitialExport(): Boolean = hasCompletedInitialSync()
 
     private fun hasCompletedInitialSync(): Boolean = syncPrefs.getBoolean(fullDoneKey(), false)
     private fun markFullExportDone() {
         if (!writesAllowed()) return
-        syncPrefs.edit().putBoolean(fullDoneKey(), true).apply()
+        syncPrefs.edit().putBoolean(fullDoneKey(), true).putBoolean(forceFullKey(), false).apply()
     }
 
     // MARK: - Sync State (Mutex-protected disk I/O)
