@@ -11,6 +11,7 @@ internal object SyncAuth {
      */
     fun disconnectUrl(apiBaseUrl: String, userId: String, providerId: String): String {
         val base = apiBaseUrl.trimEnd('/')
-        return "$base/users/$userId/connections/$providerId"
+        val provider = if (providerId == ProviderIds.GOOGLE) "health_connect" else providerId
+        return "$base/users/$userId/connections/$provider"
     }
 }
