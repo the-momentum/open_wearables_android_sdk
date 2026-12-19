@@ -116,6 +116,7 @@ class SamsungHealthManager(
     override fun getTrackedTypes(): Set<String> = trackedTypeIds
 
     override fun isAvailable(): Boolean {
+        if (!SamsungHealthSdk.isPresent) return false
         return try {
             val packageInfo = context.packageManager.getPackageInfo(SAMSUNG_HEALTH_PACKAGE, 0)
             @Suppress("DEPRECATION")
@@ -133,6 +134,9 @@ class SamsungHealthManager(
      * Returns detailed availability info with error reporting via [Outcome].
      */
     fun isAvailableDetailed(): Outcome<Boolean> {
+        if (!SamsungHealthSdk.isPresent) {
+            return Outcome.Error(IllegalStateException(SamsungHealthSdk.MISSING_MESSAGE), "Samsung Health Data SDK not found")
+        }
         return try {
             val packageInfo = context.packageManager.getPackageInfo(SAMSUNG_HEALTH_PACKAGE, 0)
             @Suppress("DEPRECATION")
@@ -166,6 +170,10 @@ class SamsungHealthManager(
             true
         } catch (e: Exception) {
             logger("Failed to connect to Samsung Health: ${e.message}")
+            false
+        } catch (e: LinkageError) {
+            // The app's Samsung Health Data SDK does not match the API this SDK was built against.
+            logger("Failed to connect to Samsung Health: ${e.javaClass.simpleName}: ${e.message}")
             false
         }
     }
@@ -463,13 +471,16 @@ class SamsungHealthManager(
         val aggregateOpName: String
     )
 
-    private fun getAggregateConfig(typeId: String): AggregateConfig? = when (typeId) {
-        "steps" -> AggregateConfig(DataTypes.STEPS, "TOTAL", "TOTAL")
-        // fieldName is the local map key convertRecords reads. The Samsung
-        // operation is active calories. TOTAL_CALORIES is not an ActivitySummary
-        // operation, so the old lookup missed and a fallback uploaded distance as kcal.
-        "activeEnergy" -> AggregateConfig(DataTypes.ACTIVITY_SUMMARY, "TOTAL_CALORIES", "TOTAL_ACTIVE_CALORIES_BURNED")
-        else -> null
+    private fun getAggregateConfig(typeId: String): AggregateConfig? {
+        if (!SamsungHealthSdk.isPresent) return null
+        return when (typeId) {
+            "steps" -> AggregateConfig(DataTypes.STEPS, "TOTAL", "TOTAL")
+            // fieldName is the local map key convertRecords reads. The Samsung
+            // operation is active calories. TOTAL_CALORIES is not an ActivitySummary
+            // operation, so the old lookup missed and a fallback uploaded distance as kcal.
+            "activeEnergy" -> AggregateConfig(DataTypes.ACTIVITY_SUMMARY, "TOTAL_CALORIES", "TOTAL_ACTIVE_CALORIES_BURNED")
+            else -> null
+        }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -1064,7 +1075,9 @@ class SamsungHealthManager(
     // Samsung SDK internals
     // -----------------------------------------------------------------------
 
+    /** Null without the Samsung Health Data SDK: touching [DataTypes] would throw NoClassDefFoundError. */
     private fun mapToDataType(typeId: String): DataType? {
+        if (!SamsungHealthSdk.isPresent) return null
         if (NutritionPayload.isTrackedType(typeId)) return DataTypes.NUTRITION
         return try {
             when (typeId) {
