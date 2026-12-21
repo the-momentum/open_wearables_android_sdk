@@ -105,6 +105,26 @@ interface HealthDataProvider {
      */
     suspend fun readChanges(typeId: String, token: String): ChangeReadResult =
         ChangeReadResult.unavailable()
+
+    /**
+     * Payload record types a resent day of [typeId] replaces on the server. Empty when deletions of the type
+     * are not resent: the provider gives no record id, or the backend removes the type by id.
+     */
+    fun deletionReplaceTypes(typeId: String): List<String> = emptyList()
+
+    /**
+     * Every record of [typeId] the provider returns for `[startMs, endMs)`, page by page, converted whole.
+     * Returns false when the provider could not be read.
+     */
+    suspend fun readDeletionWindow(
+        typeId: String,
+        startMs: Long,
+        endMs: Long,
+        onPage: (UnifiedHealthData) -> Unit,
+    ): Boolean = false
+
+    /** Record ids added and deleted since [token], without moving it; null when the changes could not be read. */
+    suspend fun changesSince(typeId: String, token: String): DeletionChanges? = null
 }
 
 data class ChangeReadResult(
@@ -114,6 +134,7 @@ data class ChangeReadResult(
     val upsertCount: Int = 0,
     val deletedCount: Int = 0,
     val tokenExpired: Boolean = false,
+    val deletedIds: List<String> = emptyList(),
 ) {
     companion object {
         fun unavailable() = ChangeReadResult()
