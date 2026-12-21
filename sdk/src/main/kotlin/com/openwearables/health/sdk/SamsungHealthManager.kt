@@ -21,6 +21,7 @@ import com.samsung.android.sdk.health.data.request.LocalTimeFilter
 import com.samsung.android.sdk.health.data.request.Ordering
 import com.samsung.android.sdk.health.data.request.AggregateRequest
 import com.samsung.android.sdk.health.data.request.ReadDataRequest
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.withContext
 import java.lang.ref.WeakReference
 import java.time.Instant
@@ -56,6 +57,10 @@ class SamsungHealthManager(
         private const val CHANGE_CURSOR_PREFIX = "sht:"
         private const val CHANGE_PAGE_PREFIX = "shp:"
         private const val CHANGE_PAGE_SIZE = 1000
+        private const val DELETION_READ_PAGES = 50
+
+        /** A day check that needs more change pages than this is resent instead. */
+        private const val DELETION_CHANGE_PAGES = 20
     }
 
     // -----------------------------------------------------------------------
@@ -207,7 +212,7 @@ class SamsungHealthManager(
             }
 
             var pageToken = cursor.pageToken
-            var deleted = 0
+            val deleted = mutableListOf<String>()
             val points = mutableListOf<HealthDataPoint>()
             var hasMore = false
             try {
@@ -222,7 +227,7 @@ class SamsungHealthManager(
                     val response = store.readChanges(builder.build())
                     for (change in response.dataList) {
                         when (change.changeType) {
-                            ChangeType.DELETE -> deleted++
+                            ChangeType.DELETE -> change.deleteDataUid?.let { deleted.add(it) }
                             ChangeType.UPSERT -> (change.upsertDataPoint as? HealthDataPoint)?.let { points.add(it) }
                         }
                     }
@@ -247,7 +252,7 @@ class SamsungHealthManager(
             }
             if (points.isEmpty()) {
                 return@withContext ChangeReadResult(
-                    nextToken = nextToken, hasMore = hasMore, deletedCount = deleted,
+                    nextToken = nextToken, hasMore = hasMore, deletedCount = deleted.size, deletedIds = deleted,
                 )
             }
             val raw = points.mapNotNull { parseDataPoint(typeId, it) }
@@ -257,9 +262,100 @@ class SamsungHealthManager(
                 nextToken = nextToken,
                 hasMore = hasMore,
                 upsertCount = points.size,
-                deletedCount = deleted,
+                deletedCount = deleted.size,
+                deletedIds = deleted,
             )
         }
+
+    /** Types with data point uids and a change stream; steps and active calories are hourly aggregates. */
+    override fun deletionReplaceTypes(typeId: String): List<String> = when (typeId) {
+        "heartRate" -> listOf("HEART_RATE")
+        "oxygenSaturation" -> listOf("OXYGEN_SATURATION")
+        "bloodGlucose" -> listOf("BLOOD_GLUCOSE")
+        "bloodPressure", "bloodPressureSystolic", "bloodPressureDiastolic" ->
+            listOf("BLOOD_PRESSURE_SYSTOLIC", "BLOOD_PRESSURE_DIASTOLIC")
+        "bodyTemperature" -> listOf("BODY_TEMPERATURE")
+        "flightsClimbed" -> listOf("FLOORS_CLIMBED")
+        "bodyMass", "bodyFatPercentage", "leanBodyMass", "height", "bmi" -> listOf(
+            "WEIGHT", "HEIGHT", "BODY_FAT", "BODY_FAT_MASS", "LEAN_BODY_MASS", "SKELETAL_MUSCLE_MASS", "BMI",
+            "BASAL_METABOLIC_RATE",
+        )
+        else -> emptyList()
+    }
+
+    /** Blood pressure pulse is uploaded as `HEART_RATE`, so a resent heart-rate day carries it too. */
+    override fun deletionCompanionTypes(typeId: String): List<String> =
+        if (typeId == "heartRate") trackedTypeIds.filter { mapToDataType(it) == DataTypes.BLOOD_PRESSURE } else emptyList()
+
+    override suspend fun readDeletionWindow(
+        typeId: String,
+        startMs: Long,
+        endMs: Long,
+        onPage: (UnifiedHealthData) -> Unit,
+    ): Boolean = withContext(dispatchers.io) {
+        val readable = mapToDataType(typeId) as? DataType.Readable<*, *> ?: return@withContext false
+        if (healthDataStore == null) connect()
+        val store = healthDataStore ?: return@withContext false
+        try {
+            var pageToken: String? = null
+            var pages = 0
+            do {
+                @Suppress("UNCHECKED_CAST")
+                val builder = readable.readDataRequestBuilder as? ReadDataRequest.DualTimeBuilder<HealthDataPoint>
+                    ?: return@withContext false
+                builder.setInstantTimeFilter(InstantTimeFilter.of(Instant.ofEpochMilli(startMs), Instant.ofEpochMilli(endMs)))
+                builder.setPageSize(CHANGE_PAGE_SIZE)
+                pageToken?.let { builder.setPageToken(it) }
+                val response = store.readData(builder.build())
+                val raw = response.dataList.mapNotNull { parseDataPoint(typeId, it) }
+                if (raw.isNotEmpty()) onPage(convertToUnified(typeId, filterImplausibleTimestamps(typeId, raw)).data)
+                pageToken = response.pageToken
+            } while (pageToken != null && ++pages < DELETION_READ_PAGES)
+            pageToken == null
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger("  $typeId: deletion read failed: ${e.javaClass.simpleName}: ${e.message}")
+            false
+        }
+    }
+
+    /** Reads `[cursor start, now)`: a superset of what the sync has not seen yet is safe for the day check. */
+    override suspend fun changesSince(typeId: String, token: String): DeletionChanges? = withContext(dispatchers.io) {
+        val readable = mapToDataType(typeId) as? DataType.ChangeReadable<*> ?: return@withContext null
+        val cursor = parseSamsungChangeCursor(token) ?: return@withContext null
+        if (healthDataStore == null) connect()
+        val store = healthDataStore ?: return@withContext null
+        val endMs = System.currentTimeMillis()
+        if (cursor.startMs >= endMs) return@withContext DeletionChanges(emptySet(), emptyList())
+        try {
+            val added = HashSet<String>()
+            val deleted = ArrayList<String>()
+            var pageToken: String? = null
+            var pages = 0
+            do {
+                if (++pages > DELETION_CHANGE_PAGES) return@withContext null
+                val builder = readable.changedDataRequestBuilder
+                builder.setChangeTimeFilter(InstantTimeFilter.of(Instant.ofEpochMilli(cursor.startMs), Instant.ofEpochMilli(endMs)))
+                builder.setPageSize(CHANGE_PAGE_SIZE)
+                pageToken?.let { builder.setPageToken(it) }
+                val response = store.readChanges(builder.build())
+                for (change in response.dataList) {
+                    when (change.changeType) {
+                        ChangeType.DELETE -> change.deleteDataUid?.let { deleted.add(it) }
+                        ChangeType.UPSERT -> (change.upsertDataPoint as? HealthDataPoint)?.uid?.let { added.add(it) }
+                    }
+                }
+                pageToken = response.pageToken
+            } while (pageToken != null)
+            DeletionChanges(added, deleted)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger("  $typeId: changes since sync failed: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
 
     private data class SamsungChangeCursor(val startMs: Long, val endMs: Long?, val pageToken: String?)
 

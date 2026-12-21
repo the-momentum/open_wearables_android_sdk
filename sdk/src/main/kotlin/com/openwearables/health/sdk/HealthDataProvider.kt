@@ -112,6 +112,9 @@ interface HealthDataProvider {
      */
     fun deletionReplaceTypes(typeId: String): List<String> = emptyList()
 
+    /** Other tracked types that also upload records of a payload type [typeId]'s resent day replaces. */
+    fun deletionCompanionTypes(typeId: String): List<String> = emptyList()
+
     /**
      * Every record of [typeId] the provider returns for `[startMs, endMs)`, page by page, converted whole.
      * Returns false when the provider could not be read.

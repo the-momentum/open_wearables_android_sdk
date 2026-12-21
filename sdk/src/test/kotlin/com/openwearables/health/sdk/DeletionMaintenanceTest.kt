@@ -221,11 +221,28 @@ class DeletionMaintenanceTest {
         assertEquals(0, provider.refusedReads)
     }
 
+    @Test
+    fun aResentDayCarriesWhatOtherTypesUploadUnderItsType() = runTest {
+        provider.add("heartRate", "kept", at(today - 1, 600))
+        provider.add("heartRate", "gone", at(today - 1, 660))
+        provider.add("bloodPressure", "pressure", at(today - 1, 720))
+        provider.companions["heartRate"] = listOf("bloodPressure")
+        maintenance(listOf("heartRate", "bloodPressure")).run()
+        deleteFromProvider("heartRate", listOf("gone"))
+
+        maintenance(listOf("heartRate", "bloodPressure")).run()
+
+        val (data, ranges) = uploads.single()
+        assertEquals(setOf("kept", "pressure-pulse"), data.records.map { it.id }.toSet())
+        assertEquals(listOf("HEART_RATE"), ranges.map { it.type })
+    }
+
     private class FakeRecord(val id: String, val times: List<Long>)
 
     private class FakeProvider : HealthDataProvider {
         val records = mutableMapOf<String, MutableList<FakeRecord>>()
         val deletedSinceSync = mutableListOf<String>()
+        val companions = mutableMapOf<String, List<String>>()
         var onChangesRead: () -> Unit = {}
         var readableSinceMs: Long? = null
         var refusedReads = 0
@@ -249,8 +266,11 @@ class DeletionMaintenanceTest {
         override fun deletionReplaceTypes(typeId: String) = when (typeId) {
             "steps" -> listOf("STEP_COUNT")
             "heartRate" -> listOf("HEART_RATE")
+            "bloodPressure" -> listOf("BLOOD_PRESSURE_SYSTOLIC")
             else -> emptyList()
         }
+
+        override fun deletionCompanionTypes(typeId: String) = companions[typeId].orEmpty()
 
         override suspend fun readDeletionWindow(
             typeId: String,
@@ -277,6 +297,13 @@ class DeletionMaintenanceTest {
         private fun unified(typeId: String, record: FakeRecord): List<UnifiedRecord> {
             val source = UnifiedSource(null, null, null, null, null, null, null)
             val type = deletionReplaceTypes(typeId).single()
+            if (typeId == "bloodPressure") {
+                val iso = UnifiedTimestamp.fromEpochMs(record.times.single())
+                return listOf(
+                    UnifiedRecord("${record.id}-sys", type, iso, iso, null, source, 120.0, null, record.id, null),
+                    UnifiedRecord("${record.id}-pulse", "HEART_RATE", iso, iso, null, source, 70.0, null, record.id, null),
+                )
+            }
             if (record.times.size == 1) {
                 val iso = UnifiedTimestamp.fromEpochMs(record.times.single())
                 return listOf(UnifiedRecord(record.id, type, iso, iso, null, source, 1.0, null, null, null))
