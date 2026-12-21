@@ -8,6 +8,7 @@ import kotlin.io.path.createTempDirectory
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DeletionMaintenanceTest {
@@ -19,6 +20,8 @@ class DeletionMaintenanceTest {
     private val provider = FakeProvider()
     private val uploads = mutableListOf<Pair<UnifiedHealthData, List<ReplaceRange>>>()
     private var cancelled = false
+    private var target = today - 3
+    private var onUpload: () -> Unit = {}
 
     @AfterTest
     fun cleanUp() {
@@ -29,11 +32,12 @@ class DeletionMaintenanceTest {
         provider = provider,
         store = store,
         types = types,
-        targetDay = { today - 3 },
+        targetDay = { target },
         syncStartMs = null,
         changeToken = { "token" },
         upload = { data, ranges ->
             uploads.add(data to ranges)
+            onUpload()
             true
         },
         deadlineMs = Long.MAX_VALUE,
@@ -177,12 +181,54 @@ class DeletionMaintenanceTest {
         assertEquals(syncStart, ranges.single().startMs)
     }
 
+    @Test
+    fun aSignOutDuringAnUploadLeavesNoFiles() = runTest {
+        provider.add("steps", "a", at(today - 1, 10))
+        provider.add("steps", "b", at(today - 1, 20))
+        maintenance().run()
+        deleteFromProvider("steps", listOf("a"))
+        onUpload = { store.clear() }
+
+        maintenance().run()
+
+        assertEquals(1, uploads.size)
+        assertFalse(store.directory.exists())
+    }
+
+    @Test
+    fun theTargetKeepsToTheYearTheSyncStartAndTheReadableHistory() {
+        assertEquals(today - DeletionMaintenance.RETENTION_DAYS, deletionIndexTarget(now, null, null))
+        assertEquals(today - 20, deletionIndexTarget(now, at(today - 20, 600), null))
+        assertEquals(today - 3, deletionIndexTarget(now, at(today - 20, 600), at(today - 5, 600)))
+    }
+
+    @Test
+    fun withoutTheHistoryPermissionTheIndexDropsDaysItCanNoLongerRead() = runTest {
+        provider.add("steps", "old", at(today - 8, 10))
+        provider.add("steps", "recent", at(today - 2, 10))
+        target = today - 10
+        maintenance().run()
+        assertEquals(listOf(today - 8), store.state("steps", target).days(containing = "old"))
+
+        provider.readableSinceMs = at(today - 5, 600)
+        target = deletionIndexTarget(now, null, provider.readableSinceMs)
+        maintenance().run()
+
+        val state = store.state("steps", target)
+        assertTrue(state.isReady)
+        assertTrue(state.days.keys.all { it >= today - 3 })
+        assertEquals(listOf(today - 2), state.days(containing = "recent"))
+        assertEquals(0, provider.refusedReads)
+    }
+
     private class FakeRecord(val id: String, val times: List<Long>)
 
     private class FakeProvider : HealthDataProvider {
         val records = mutableMapOf<String, MutableList<FakeRecord>>()
         val deletedSinceSync = mutableListOf<String>()
         var onChangesRead: () -> Unit = {}
+        var readableSinceMs: Long? = null
+        var refusedReads = 0
 
         fun add(type: String, id: String, vararg times: Long) {
             records.getOrPut(type) { mutableListOf() }.add(FakeRecord(id, times.toList()))
@@ -212,10 +258,16 @@ class DeletionMaintenanceTest {
             endMs: Long,
             onPage: (UnifiedHealthData) -> Unit,
         ): Boolean {
+            if (readableSinceMs?.let { startMs < it } == true) {
+                refusedReads++
+                return false
+            }
             val matching = records[typeId].orEmpty().filter { r -> r.times.any { it in startMs until endMs } }
             onPage(UnifiedHealthData(records = matching.flatMap { unified(typeId, it) }))
             return true
         }
+
+        override suspend fun deletionReadableSinceMs() = readableSinceMs
 
         override suspend fun changesSince(typeId: String, token: String): DeletionChanges {
             onChangesRead()

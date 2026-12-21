@@ -340,6 +340,15 @@ class DeletionIndexTest {
     }
 
     @Test
+    fun aRecordMovedOffTheDaySinceTheSyncMakesTheDayUnknown() {
+        val state = DeletionIndexState(frontierDay = 10, targetDay = 10)
+        state.replaceDay(12, listOf("x", "z"), today = 20)
+        state.replaceDay(13, listOf("y"), today = 20)
+
+        assertEquals(DayCheck.Unknown, state.check(12, emptySet(), setOf("z")))
+    }
+
+    @Test
     fun aDayIsUnknownWithoutTheChangesSinceTheSync() {
         val state = DeletionIndexState(frontierDay = 10, targetDay = 10)
         val ids = setOf(id())
@@ -431,6 +440,18 @@ class DeletionIndexTest {
 
         assertEquals(110, state.frontierDay)
         assertFalse(state.isReady)
+    }
+
+    @Test
+    fun aNewTargetStartsTheProgressOver() {
+        val state = DeletionIndexState(frontierDay = 10, targetDay = 10)
+        state.progress = DeletionProgress(accounted = 2, checkedDays = setOf(11), pendingKey = 1)
+
+        state.retarget(10)
+        assertEquals(2, state.progress?.accounted)
+
+        state.retarget(12)
+        assertNull(state.progress)
     }
 
     @Test
@@ -593,6 +614,43 @@ class DeletionIndexTest {
         assertTrue(DeletionIndexStore(directory).pendingDeletions().isEmpty())
         assertFalse(store.state("steps", 1).isReady)
         assertFalse(store.querySucceeded("steps"))
+    }
+
+    @Test
+    fun aRunStartedBeforeAClearWritesNothing() {
+        val directory = temporaryDirectory()
+        val store = DeletionIndexStore(directory)
+        val epoch = DeletionIndexStore.epoch
+
+        store.clear()
+        store.update("steps", 1, epoch) { it.frontierDay = 1 }
+        store.addPending("steps", listOf(id()), epoch)
+        store.flush(epoch)
+
+        assertFalse(directory.exists())
+        assertFalse(store.state("steps", 1).isReady)
+        assertTrue(store.pendingDeletions().isEmpty())
+    }
+
+    @Test
+    fun signOutClearsTheUserUnderEveryProvider() {
+        val root = temporaryDirectory()
+        val google = DeletionIndexStore.shared(File(root, "google/user.a"))
+        val samsung = DeletionIndexStore.shared(File(root, "samsung/user.a"))
+        val other = DeletionIndexStore.shared(File(root, "google/user.b"))
+        for (store in listOf(google, samsung, other)) {
+            store.addPending("steps", listOf(id()))
+            store.update("steps", 1) { it.frontierDay = 1 }
+            store.flush()
+        }
+
+        DeletionIndexStore.clearAll(root, "user.a")
+
+        assertFalse(File(root, "google/user.a").exists())
+        assertFalse(File(root, "samsung/user.a").exists())
+        assertTrue(File(root, "google/user.b").exists())
+        assertTrue(DeletionIndexStore.shared(File(root, "google/user.a")) !== google)
+        assertTrue(DeletionIndexStore.shared(File(root, "google/user.b")) === other)
     }
 
     @Test

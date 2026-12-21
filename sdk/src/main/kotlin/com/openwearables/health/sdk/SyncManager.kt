@@ -139,6 +139,8 @@ class SyncManager(
 
     private val isSyncing = AtomicBoolean(false)
     private var runEpoch = 0
+    private var runDeletionEpoch = 0
+    private var deletionReadableSinceMs: Long? = null
 
     private fun writesAllowed(): Boolean = runEpoch == syncEpoch.get()
     private val tokenRefreshLock = ReentrantLock()
@@ -304,6 +306,7 @@ class SyncManager(
             return
         }
         runEpoch = syncEpoch.get()
+        runDeletionEpoch = DeletionIndexStore.epoch
         isSyncing.set(true)
         quotaBackoffPending.set(false)
 
@@ -321,6 +324,8 @@ class SyncManager(
                 logger("No tracked types configured")
                 return
             }
+            deletionReadableSinceMs =
+                if (trackedTypes.any { replacesDaysOnDeletion(it) }) healthProvider.deletionReadableSinceMs() else null
 
             val existingState = stateMutex.withLock { loadSyncStateFromDisk() }
             val isResuming = existingState != null && existingState.hasProgress
@@ -374,7 +379,7 @@ class SyncManager(
             if (result.completed) {
                 runDeletionMaintenance(trackedTypes, endpoint, logsEndpoint, background)
             } else {
-                deletionStore().flush()
+                deletionStore().flush(runDeletionEpoch)
             }
 
             if (effectiveFullExport && !result.completed) {
@@ -1523,15 +1528,13 @@ class SyncManager(
 
     private fun replacesDaysOnDeletion(type: String): Boolean = healthProvider.deletionReplaceTypes(type).isNotEmpty()
 
+    /** Every provider's index of the signed-in user. */
     fun clearDeletionIndex() {
-        deletionStore().clear()
+        DeletionIndexStore.clearAll(File(context.filesDir, DELETION_INDEX_DIR), userKey())
     }
 
-    private fun deletionTargetDay(): Int {
-        val yearBack = DeletionDay.number(System.currentTimeMillis()) - DeletionMaintenance.RETENTION_DAYS
-        val start = syncStartTimestamp() ?: return yearBack
-        return maxOf(yearBack, DeletionDay.number(start))
-    }
+    private fun deletionTargetDay(): Int =
+        deletionIndexTarget(System.currentTimeMillis(), syncStartTimestamp(), deletionReadableSinceMs)
 
     /** Held back while reported deletions are only in memory: a saved token would never report them again. */
     private fun changeTokenToKeep(type: String, next: String, held: String?): String? {
@@ -1543,7 +1546,7 @@ class SyncManager(
     /** A deletion that can't be written stays in memory until a later write succeeds; the sync goes on. */
     private fun enqueueDeletions(type: String, ids: List<String>) {
         if (ids.isEmpty() || !replacesDaysOnDeletion(type)) return
-        if (!deletionStore().addPending(type, ids)) {
+        if (!deletionStore().addPending(type, ids, runDeletionEpoch)) {
             logger("  $type: could not save ${ids.size} deletions, kept in memory")
         }
     }
@@ -1554,7 +1557,9 @@ class SyncManager(
         for (result in results) {
             if (result.data.records.isEmpty() || !replacesDaysOnDeletion(result.type)) continue
             val daysById = daysByRecord(result.data.records)
-            deletionStore().update(result.type, target) { it.insertSynced(daysById, today, mayBeUpdates = result.fromChanges) }
+            deletionStore().update(result.type, target, runDeletionEpoch) {
+                it.insertSynced(daysById, today, mayBeUpdates = result.fromChanges)
+            }
         }
     }
 
@@ -1571,7 +1576,7 @@ class SyncManager(
         val store = deletionStore()
         val indexed = types.filter { replacesDaysOnDeletion(it) }
         if (indexed.isEmpty()) {
-            store.flush()
+            store.flush(runDeletionEpoch)
             return
         }
         val startedAt = System.currentTimeMillis()
@@ -1592,10 +1597,11 @@ class SyncManager(
             deadlineMs = startedAt + budget,
             isCancelled = cancelled,
             logger = logger,
+            epoch = runDeletionEpoch,
         )
         maintenance.run()
         if (cancelled()) return
-        store.flush()
+        store.flush(runDeletionEpoch)
         val report = maintenance.report
         val target = deletionTargetDay()
         val states = indexed.map { store.state(it, target) }

@@ -602,6 +602,11 @@ class HealthConnectManager(
         @Suppress("UNCHECKED_CAST")
         val recordClass = mapToRecordClass(typeId) as? KClass<Record> ?: return@withContext false
         try {
+            val readableSince = deletionReadableSinceMs()
+            if (readableSince != null && startMs < readableSince) {
+                logger("  $typeId: deletion read before the readable history refused")
+                return@withContext false
+            }
             var pageToken: String? = null
             do {
                 val response = hcClient.readRecords(
@@ -623,6 +628,23 @@ class HealthConnectManager(
             logger("  $typeId: deletion read failed: ${e.javaClass.simpleName}: ${e.message}")
             false
         }
+    }
+
+    /**
+     * Without the history permission Health Connect leaves out records older than 30 days before the first grant
+     * and gives no way to read that date, so the last 30 days are the readable part.
+     */
+    override suspend fun deletionReadableSinceMs(): Long? = withContext(dispatchers.io) {
+        if (client == null) withContext(dispatchers.main) { connect() }
+        val granted = try {
+            client?.permissionController?.getGrantedPermissions().orEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger("Health Connect history permission check failed: ${e.message}")
+            emptySet()
+        }
+        if (HealthConnectPermissionPolicy.HISTORY in granted) null else System.currentTimeMillis() - HISTORY_LIMIT_MS
     }
 
     override suspend fun changesSince(typeId: String, token: String): DeletionChanges? = withContext(dispatchers.io) {
@@ -1903,6 +1925,7 @@ class HealthConnectManager(
         private const val WORKOUT_SIDE_QUERIES_PER_PAGE = 24
 
         private const val DELETION_READ_PAGE_SIZE = 5000
+        private const val HISTORY_LIMIT_MS = 30 * 86_400_000L
 
         /** A day check that needs more change pages than this is resent instead. */
         private const val DELETION_CHANGE_PAGES = 20

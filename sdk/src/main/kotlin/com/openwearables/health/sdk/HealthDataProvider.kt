@@ -125,6 +125,9 @@ interface HealthDataProvider {
 
     /** Record ids added and deleted since [token], without moving it; null when the changes could not be read. */
     suspend fun changesSince(typeId: String, token: String): DeletionChanges? = null
+
+    /** Earliest time reads return every record from; null when the whole history is readable. */
+    suspend fun deletionReadableSinceMs(): Long? = null
 }
 
 data class ChangeReadResult(

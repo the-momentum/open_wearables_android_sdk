@@ -38,6 +38,17 @@ internal fun daysByRecord(records: List<UnifiedRecord>): Map<String, Set<Int>> {
 internal fun DeletionIndexStore.tokenToKeep(next: String, held: String?): String? =
     if (savePendingIfUnsaved()) next else held
 
+/**
+ * The oldest day the index covers: a year back, not before the sync start, and only days the provider returns
+ * whole, the day before included, since reads take a day more on each side.
+ */
+internal fun deletionIndexTarget(nowMs: Long, syncStartMs: Long?, readableSinceMs: Long?): Int {
+    var day = DeletionDay.number(nowMs) - DeletionMaintenance.RETENTION_DAYS
+    if (syncStartMs != null) day = max(day, DeletionDay.number(syncStartMs))
+    if (readableSinceMs != null) day = max(day, DeletionDay.number(readableSinceMs) + 2)
+    return day
+}
+
 internal fun DeletionIndexState.insertSynced(daysById: Map<String, Set<Int>>, today: Int, mayBeUpdates: Boolean = false) {
     if (frontierDay == null) return
     if (mayBeUpdates) markMovedRecords(daysById)
@@ -62,6 +73,7 @@ internal class DeletionMaintenance(
     private val isCancelled: suspend () -> Boolean,
     private val logger: (String) -> Unit,
     private val now: () -> Long = System::currentTimeMillis,
+    private val epoch: Int = DeletionIndexStore.epoch,
 ) {
     class Report {
         var windowsBuilt = 0
@@ -76,7 +88,7 @@ internal class DeletionMaintenance(
 
     val report = Report()
 
-    private suspend fun hasTime(): Boolean = !isCancelled() && now() < deadlineMs
+    private suspend fun hasTime(): Boolean = !isCancelled() && epoch == DeletionIndexStore.epoch && now() < deadlineMs
 
     private fun today(): Int = DeletionDay.number(now())
 
@@ -116,12 +128,12 @@ internal class DeletionMaintenance(
         if (exhaustive && state.isReady && unmatched.isNotEmpty() && (state.progress?.accounted ?: 0) == 0) {
             report.deletionsUnresolved += unmatched.size
             report.notFoundByType[type] = (report.notFoundByType[type] ?: 0) + unmatched.size
-            store.removePending(type, unmatched)
+            store.removePending(type, unmatched, epoch)
             ids = ids - unmatched.toSet()
             logger("$type: ${unmatched.size} deletions not in the day filters, ignored")
         }
         if (ids.isEmpty()) {
-            store.update(type, target) { it.progress = null }
+            store.update(type, target, epoch) { it.progress = null }
             return emptyList()
         }
 
@@ -132,18 +144,18 @@ internal class DeletionMaintenance(
             settleDeletions(type, ids)
             return emptyList()
         }
-        store.update(type, target) { it.progress = progress }
+        store.update(type, target, epoch) { it.progress = progress }
         return remaining.sortedWith(compareByDescending<Int> { matches[it] ?: 0 }.thenByDescending { it })
     }
 
     /** Progress goes to disk before the deletions leave, so a kill in between only checks them again. */
     private fun settleDeletions(type: String, ids: Set<String>) {
-        store.update(type, targetDay()) { state ->
+        store.update(type, targetDay(), epoch) { state ->
             state.progress = null
             state.spans.keys.removeAll(ids)
         }
-        store.flush()
-        store.removePending(type, ids)
+        store.flush(epoch)
+        store.removePending(type, ids, epoch)
         report.deletionsResolved += ids.size
     }
 
@@ -158,7 +170,7 @@ internal class DeletionMaintenance(
             if (!hasTime()) return
             val changes = changeToken(type)?.let { provider.changesSince(type, it) }
             if (changes != null && changes.deleted.isNotEmpty()) {
-                store.addPending(type, changes.deleted)
+                store.addPending(type, changes.deleted, epoch)
                 return
             }
             if (!hasTime()) return
@@ -167,12 +179,12 @@ internal class DeletionMaintenance(
             val check = store.state(type, target).check(day, present, changes?.added)
             report.daysChecked++
             if (check == DayCheck.Clean) {
-                store.update(type, target) { it.progress = it.progress?.let { p -> p.copy(checkedDays = p.checkedDays + day) } }
+                store.update(type, target, epoch) { it.progress = it.progress?.let { p -> p.copy(checkedDays = p.checkedDays + day) } }
                 continue
             }
             if (!resendDay(type, day, records, check)) continue
             val today = today()
-            store.update(type, targetDay()) { state ->
+            store.update(type, targetDay(), epoch) { state ->
                 state.replaceDay(day, present, today)
                 state.progress = state.progress?.let { p ->
                     p.copy(
@@ -181,7 +193,7 @@ internal class DeletionMaintenance(
                     )
                 }
             }
-            store.flush()
+            store.flush(epoch)
             report.daysResent++
             val state = store.state(type, target)
             val pending = store.pendingDeletions()[type]
@@ -219,7 +231,7 @@ internal class DeletionMaintenance(
                 val startDay = max(target, endDay - WINDOW_DAYS)
                 val window = readWindow(type, startDay, endDay) ?: return
                 if (isCancelled()) return
-                store.update(type, target) { s ->
+                store.update(type, target, epoch) { s ->
                     for ((day, ids) in window.idsByDay) s.replaceDay(day, ids, today)
                     s.recordSpans(window.daysById)
                     s.frontierDay = startDay
@@ -245,7 +257,7 @@ internal class DeletionMaintenance(
             var state = store.state(type, target)
             val ids = pending[type].orEmpty()
             if (ids.isEmpty() && state.retired != null && store.querySucceeded(type)) {
-                store.update(type, target) { it.retired = null }
+                store.update(type, target, epoch) { it.retired = null }
                 state = store.state(type, target)
             }
             val owed = ids.flatMapTo(HashSet()) { state.days(containing = it) }
@@ -258,7 +270,7 @@ internal class DeletionMaintenance(
             val window = readWindow(type, day, day + 1) ?: return
             if (isCancelled()) return
             val today = today()
-            store.update(type, targetDay()) { state ->
+            store.update(type, targetDay(), epoch) { state ->
                 state.rebuildDay(day, window.idsByDay[day].orEmpty(), today)
                 state.recordSpans(window.daysById)
             }

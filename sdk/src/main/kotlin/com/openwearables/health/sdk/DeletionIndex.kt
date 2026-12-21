@@ -15,6 +15,7 @@ import java.time.Instant
 import java.time.ZoneOffset
 import java.time.format.DateTimeFormatter
 import java.util.Base64
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.ceil
 import kotlin.math.ln
 import kotlin.math.max
@@ -186,8 +187,12 @@ internal data class DeletionIndexState(
     /** How many day filters a deletion of [id] is missing from once those days are read again. */
     fun weight(id: String): Int = spans[id]?.count { covers(it) }?.coerceAtLeast(1) ?: 1
 
-    /** Moves the build target. Days older than the target are dropped; a target further back reopens the build. */
+    /**
+     * Moves the build target. Days older than the target are dropped; a target further back reopens the build.
+     * Progress starts over: what the pending deletions are missing from changes with the days.
+     */
     fun retarget(day: Int) {
+        if (day != targetDay) progress = null
         frontierDay?.let { if (it < day) frontierDay = day }
         targetDay = day
         days.keys.removeAll { it < day }
@@ -208,13 +213,9 @@ internal data class DeletionIndexState(
         if (retired?.get(day) != null) return DayCheck.Unknown
         val bloom = days[day]
         if (bloom != null && !bloom.exact) return DayCheck.Unknown
-        var kept = 0
-        for (id in present) {
-            if (id !in added) kept++
-            // Health Connect updates records in place: an updated record may already be counted.
-            else if (bloom?.mightContain(id) == true) return DayCheck.Unknown
-        }
-        val missing = (bloom?.count ?: 0) - kept
+        // An updated record may already be counted here, whether it is still on the day or moved off it.
+        if (bloom != null && added.any { bloom.mightContain(it) }) return DayCheck.Unknown
+        val missing = (bloom?.count ?: 0) - present.count { it !in added }
         return when {
             missing < 0 -> DayCheck.Unknown
             missing == 0 -> DayCheck.Clean
@@ -319,12 +320,18 @@ internal class DeletionIndexStore(val directory: File) {
         return state
     }
 
-    fun update(typeId: String, targetDay: Int, body: (DeletionIndexState) -> Unit) = synchronized(lock) {
-        body(loadedState(typeId, targetDay))
-        dirty.add(typeId)
-    }
+    private fun isStale(epoch: Int?) = epoch != null && epoch != generation.get()
 
-    fun flush() = synchronized(lock) {
+    /** A write tagged with an [epoch] from before the last [clear] is dropped, so a stale run can't bring files back. */
+    fun update(typeId: String, targetDay: Int, epoch: Int? = null, body: (DeletionIndexState) -> Unit) =
+        synchronized(lock) {
+            if (isStale(epoch)) return@synchronized
+            body(loadedState(typeId, targetDay))
+            dirty.add(typeId)
+        }
+
+    fun flush(epoch: Int? = null) = synchronized(lock) {
+        if (isStale(epoch)) return@synchronized
         if (pendingUnsaved) pending?.let { savePending(it) }
         if (dirty.isEmpty()) return@synchronized
         directory.mkdirs()
@@ -361,18 +368,20 @@ internal class DeletionIndexStore(val directory: File) {
     }
 
     /** False when the file could not be written; the deletions stay in memory and the next write saves them. */
-    fun addPending(typeId: String, ids: Collection<String>): Boolean {
+    fun addPending(typeId: String, ids: Collection<String>, epoch: Int? = null): Boolean {
         if (ids.isEmpty()) return true
         return synchronized(lock) {
+            if (isStale(epoch)) return@synchronized true
             val value = loadedPending()
             value.getOrPut(typeId) { mutableSetOf() }.addAll(ids)
             savePending(value)
         }
     }
 
-    fun removePending(typeId: String, ids: Collection<String>) {
+    fun removePending(typeId: String, ids: Collection<String>, epoch: Int? = null) {
         if (ids.isEmpty()) return
         synchronized(lock) {
+            if (isStale(epoch)) return@synchronized
             val value = loadedPending()
             value[typeId]?.removeAll(ids.toSet())
             savePending(value)
@@ -405,6 +414,7 @@ internal class DeletionIndexStore(val directory: File) {
     fun querySucceeded(typeId: String): Boolean = synchronized(lock) { typeId in goodQueries }
 
     fun clear() = synchronized(lock) {
+        generation.incrementAndGet()
         states.clear()
         dirty.clear()
         goodQueries.clear()
@@ -426,10 +436,25 @@ internal class DeletionIndexStore(val directory: File) {
         private const val PENDING_FILE = "pending.json"
         private val json = Json { ignoreUnknownKeys = true }
         private val shared = HashMap<String, DeletionIndexStore>()
+        private val generation = AtomicInteger()
+
+        /** Taken when a run starts; its writes are dropped once a store is cleared. */
+        val epoch: Int get() = generation.get()
 
         /** One store per directory in the process: workers build their own sync manager but share its filters. */
         fun shared(directory: File): DeletionIndexStore = synchronized(shared) {
             shared.getOrPut(directory.path) { DeletionIndexStore(directory) }
+        }
+
+        /** Clears the stores of [userKey] under every provider in [root] and forgets them. */
+        fun clearAll(root: File, userKey: String) = synchronized(shared) {
+            generation.incrementAndGet()
+            val directories = root.listFiles().orEmpty().map { File(it, userKey).path } +
+                shared.keys.filter { File(it).name == userKey && File(it).parentFile?.parentFile == root }
+            for (path in directories.toSet()) {
+                shared.remove(path)?.clear()
+                File(path).deleteRecursively()
+            }
         }
     }
 }
