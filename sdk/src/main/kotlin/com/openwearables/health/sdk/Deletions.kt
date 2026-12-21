@@ -209,8 +209,14 @@ internal class DeletionMaintenance(
         val dayStart = DeletionDay.start(day)
         val rangeStart = max(dayStart, syncStartMs ?: dayStart)
         val rangeEnd = DeletionDay.start(day + 1)
-        val sent = records.filter { (it.startMillis() ?: Long.MIN_VALUE) >= rangeStart }
-        val ranges = provider.deletionReplaceTypes(type).map { ReplaceRange(it, rangeStart, rangeEnd) }
+        val replaced = provider.deletionReplaceTypes(type)
+        val companions = ArrayList<UnifiedRecord>()
+        for (companion in provider.deletionCompanionTypes(type)) {
+            val read = readDay(companion, day) ?: return false
+            read.filterTo(companions) { it.type in replaced }
+        }
+        val sent = (records + companions).filter { (it.startMillis() ?: Long.MIN_VALUE) >= rangeStart }
+        val ranges = replaced.map { ReplaceRange(it, rangeStart, rangeEnd) }
         val missing = (check as? DayCheck.Missing)?.let { "${it.count} missing" } ?: "missing unknown"
         logger("  $type: resending ${sent.size} samples of day ${DeletionDay.label(day)}, $missing")
         if (!hasTime()) return false
