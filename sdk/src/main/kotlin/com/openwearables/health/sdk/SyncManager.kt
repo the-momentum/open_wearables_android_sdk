@@ -9,6 +9,8 @@ import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.Semaphore
@@ -103,6 +105,7 @@ class SyncManager(
         }
 
         private const val CATCHUP_TOKEN_PREFIX = "catchup:"
+        private const val DELETION_INDEX_DIR = "health_deletion_index"
 
         /** One sync per process. Workers construct their own [SyncManager]. */
         internal val processSyncLock = AtomicBoolean(false)
@@ -136,6 +139,8 @@ class SyncManager(
 
     private val isSyncing = AtomicBoolean(false)
     private var runEpoch = 0
+    private var runDeletionEpoch = 0
+    private var deletionReadableSinceMs: Long? = null
 
     private fun writesAllowed(): Boolean = runEpoch == syncEpoch.get()
     private val tokenRefreshLock = ReentrantLock()
@@ -301,6 +306,7 @@ class SyncManager(
             return
         }
         runEpoch = syncEpoch.get()
+        runDeletionEpoch = DeletionIndexStore.epoch
         isSyncing.set(true)
         quotaBackoffPending.set(false)
 
@@ -318,6 +324,8 @@ class SyncManager(
                 logger("No tracked types configured")
                 return
             }
+            deletionReadableSinceMs =
+                if (trackedTypes.any { replacesDaysOnDeletion(it) }) healthProvider.deletionReadableSinceMs() else null
 
             val existingState = stateMutex.withLock { loadSyncStateFromDisk() }
             val isResuming = existingState != null && existingState.hasProgress
@@ -368,6 +376,11 @@ class SyncManager(
             val result = processTypesRoundRobin(
                 trackedTypes, effectiveFullExport, endpoint, background,
             )
+            if (result.completed) {
+                runDeletionMaintenance(trackedTypes, endpoint, logsEndpoint, background)
+            } else {
+                deletionStore().flush(runDeletionEpoch)
+            }
 
             if (effectiveFullExport && !result.completed) {
                 val durationMs = (System.currentTimeMillis() - syncStartTime).toInt()
@@ -400,6 +413,8 @@ class SyncManager(
         val nextChangeToken: String? = null,
         val isDone: Boolean = false,
         val quotaExceeded: Boolean = false,
+        /** Read from the change stream, where a record can be an update of one synced before. */
+        val fromChanges: Boolean = false,
     )
 
     private suspend fun processTypesRoundRobin(
@@ -536,6 +551,7 @@ class SyncManager(
                 }
 
                 logger("Round sent: ${mergedData.totalCount} items (${sendResult.payloadSizeKb} KB) in ${uploadMs}ms -> ${sendResult.statusCode}")
+                recordSyncedRecords(roundResults)
             }
 
             // Phase 3: Update progress for all types in this round.
@@ -557,7 +573,9 @@ class SyncManager(
                     }
                     if (!fullExport && !result.isDone) {
                         result.nextChangeToken?.let {
-                            inMemoryState?.typeProgress?.get(result.type)?.pendingChangeToken = it
+                            inMemoryState?.typeProgress?.get(result.type)?.let { progress ->
+                                progress.pendingChangeToken = changeTokenToKeep(result.type, it, progress.pendingChangeToken)
+                            }
                         }
                     }
                     if (persistComplete) {
@@ -826,9 +844,13 @@ class SyncManager(
         logger("  $type: querying changes...")
         val changes = healthProvider.readChanges(type, token)
         if (changes.tokenExpired) {
+            // Deletions written while the token was expired are not reported again.
+            deletionStore().setQuerySucceeded(type, false)
             logger("  $type: change token expired — reminting + 30-day catch-up")
             return fetchOneChunkFromChanges(type, changeToken = null, limit = limit, catchupSince = null)
         }
+        deletionStore().setQuerySucceeded(type, changes.nextToken != null)
+        enqueueDeletions(type, changes.deletedIds)
 
         val deletedNote = if (changes.deletedCount > 0) ", ${changes.deletedCount} deleted" else ""
         if (changes.data.isEmpty) {
@@ -842,7 +864,8 @@ class SyncManager(
         return FetchResult(
             type = type, data = changes.data, count = count,
             nextChangeToken = changes.nextToken ?: token,
-            isDone = isLastChunk
+            isDone = isLastChunk,
+            fromChanges = true,
         )
     }
 
@@ -884,7 +907,9 @@ class SyncManager(
         progress.sentCount += sentInChunk
         progress.isComplete = isComplete
         if (anchorTimestamp != null) progress.pendingAnchorTimestamp = anchorTimestamp
-        if (changeToken != null) progress.pendingChangeToken = changeToken
+        if (changeToken != null) {
+            progress.pendingChangeToken = changeTokenToKeep(typeIdentifier, changeToken, progress.pendingChangeToken)
+        }
         state.totalSentCount += sentInChunk
         if (isComplete) {
             state.completedTypes.add(typeIdentifier)
@@ -902,7 +927,7 @@ class SyncManager(
      * a page has few of them. The byte array sets Content-Length and can be
      * replayed after a 401.
      */
-    private fun encodeHealthPayload(data: UnifiedHealthData): ByteArray {
+    private fun encodeHealthPayload(data: UnifiedHealthData, replaceRanges: List<ReplaceRange>): ByteArray {
         val out = java.io.ByteArrayOutputStream(64 * 1024)
         val writer = android.util.JsonWriter(java.io.OutputStreamWriter(out, Charsets.UTF_8))
         writer.beginObject()
@@ -919,6 +944,10 @@ class SyncManager(
         writeValue(writer, data.workouts.map { it.toMap() })
         writer.name("sleep")
         writeValue(writer, data.sleep.map { it.toMap() })
+        if (replaceRanges.isNotEmpty()) {
+            writer.name("replaceRanges")
+            writeValue(writer, replaceRanges.map { it.toMap() })
+        }
         writer.endObject()
         writer.endObject()
         writer.flush()
@@ -961,8 +990,12 @@ class SyncManager(
         if (value == null) writer.nullValue() else writer.value(value)
     }
 
-    private suspend fun sendHealthData(endpoint: String, data: UnifiedHealthData): SendResult {
-        val bytes = withContext(dispatchers.io) { encodeHealthPayload(data) }
+    private suspend fun sendHealthData(
+        endpoint: String,
+        data: UnifiedHealthData,
+        replaceRanges: List<ReplaceRange> = emptyList(),
+    ): SendResult {
+        val bytes = withContext(dispatchers.io) { encodeHealthPayload(data, replaceRanges) }
         val body = bytes.toRequestBody("application/json".toMediaType())
         return sendWithBody(endpoint, body, AtomicLong(bytes.size.toLong()))
     }
@@ -1380,7 +1413,7 @@ class SyncManager(
         if (!writesAllowed()) return
         if (token.startsWith(CATCHUP_TOKEN_PREFIX)) return
         val current = loadChangeTokens().toMutableMap()
-        current[type] = token
+        current[type] = changeTokenToKeep(type, token, current[type]) ?: return
         syncPrefs.edit().putString(StorageKeys.KEY_CHANGE_TOKENS, json.encodeToString(current)).apply()
     }
 
@@ -1485,5 +1518,124 @@ class SyncManager(
     fun clearSyncSession() {
         clearSyncSessionInternal()
         logger("Cleared sync state")
+    }
+
+    // MARK: - Deletions
+
+    private fun deletionStore(): DeletionIndexStore = DeletionIndexStore.shared(
+        File(File(File(context.filesDir, DELETION_INDEX_DIR), healthProvider.providerId), userKey())
+    )
+
+    private fun replacesDaysOnDeletion(type: String): Boolean = healthProvider.deletionReplaceTypes(type).isNotEmpty()
+
+    /** Every provider's index of the signed-in user. */
+    fun clearDeletionIndex() {
+        DeletionIndexStore.clearAll(File(context.filesDir, DELETION_INDEX_DIR), userKey())
+    }
+
+    private fun deletionTargetDay(): Int =
+        deletionIndexTarget(System.currentTimeMillis(), syncStartTimestamp(), deletionReadableSinceMs)
+
+    /** Held back while reported deletions are only in memory: a saved token would never report them again. */
+    private fun changeTokenToKeep(type: String, next: String, held: String?): String? {
+        val kept = deletionStore().tokenToKeep(next, held)
+        if (kept != next) logger("  $type: change token not saved, deletions are not on disk yet")
+        return kept
+    }
+
+    /** A deletion that can't be written stays in memory until a later write succeeds; the sync goes on. */
+    private fun enqueueDeletions(type: String, ids: List<String>) {
+        if (ids.isEmpty() || !replacesDaysOnDeletion(type)) return
+        if (!deletionStore().addPending(type, ids, runDeletionEpoch)) {
+            logger("  $type: could not save ${ids.size} deletions, kept in memory")
+        }
+    }
+
+    private fun recordSyncedRecords(results: List<FetchResult>) {
+        val today = DeletionDay.number(System.currentTimeMillis())
+        val target = deletionTargetDay()
+        for (result in results) {
+            if (result.data.records.isEmpty() || !replacesDaysOnDeletion(result.type)) continue
+            val daysById = daysByRecord(result.data.records)
+            deletionStore().update(result.type, target, runDeletionEpoch) {
+                it.insertSynced(daysById, today, mayBeUpdates = result.fromChanges)
+            }
+        }
+    }
+
+    /**
+     * Runs after a completed sync: sends days with pending deletions, builds filters back in time, then rebuilds
+     * days that outgrew their filter. Stops when its time budget runs out; the next sync continues.
+     */
+    private suspend fun runDeletionMaintenance(
+        types: List<String>,
+        endpoint: String,
+        logsEndpoint: String,
+        background: Boolean,
+    ) {
+        val store = deletionStore()
+        val indexed = types.filter { replacesDaysOnDeletion(it) }
+        if (indexed.isEmpty()) {
+            store.flush(runDeletionEpoch)
+            return
+        }
+        val startedAt = System.currentTimeMillis()
+        val budget = if (background && !isAppInForeground()) {
+            DeletionMaintenance.BACKGROUND_BUDGET_MS
+        } else {
+            DeletionMaintenance.FOREGROUND_BUDGET_MS
+        }
+        val cancelled: suspend () -> Boolean = { !currentCoroutineContext().isActive || !writesAllowed() }
+        val maintenance = DeletionMaintenance(
+            provider = healthProvider,
+            store = store,
+            types = indexed,
+            targetDay = ::deletionTargetDay,
+            syncStartMs = syncStartTimestamp(),
+            changeToken = { loadChangeTokens()[it] },
+            upload = { data, ranges -> sendHealthData(endpoint, data, ranges).success },
+            deadlineMs = startedAt + budget,
+            isCancelled = cancelled,
+            logger = logger,
+            epoch = runDeletionEpoch,
+        )
+        maintenance.run()
+        if (cancelled()) return
+        store.flush(runDeletionEpoch)
+        val report = maintenance.report
+        val target = deletionTargetDay()
+        val states = indexed.map { store.state(it, target) }
+        val pending = store.pendingDeletions().values.sumOf { it.size }
+        val unsaved = store.unsavedPendingCount()
+        logger(
+            "Deletion index: ${states.count { it.isReady }}/${indexed.size} types ready, " +
+                "${states.sumOf { it.byteCount } / 1024} KB (${store.filesByteCount() / 1024} KB in files), " +
+                "built ${report.windowsBuilt} windows (${report.samplesIndexed} samples), " +
+                "checked ${report.daysChecked} days, resent ${report.daysResent}, " +
+                "${report.deletionsResolved} deletions resolved, ${report.deletionsUnresolved} not in filters, " +
+                "${report.daysRebuilt} days rebuilt, $pending pending" +
+                (if (unsaved > 0) " ($unsaved not saved)" else "") +
+                ", ${System.currentTimeMillis() - startedAt} ms"
+        )
+        sendDeletionsNotFoundLog(logsEndpoint, report.notFoundByType)
+    }
+
+    private suspend fun sendDeletionsNotFoundLog(logsEndpoint: String, counts: Map<String, Int>) {
+        if (counts.isEmpty()) return
+        val timestamp = dateFormatter.format(java.time.Instant.now())
+        val events = counts.keys.sorted().map {
+            mapOf(
+                "eventType" to "deletions_not_found",
+                "timestamp" to timestamp,
+                "dataType" to payloadTypeName(it),
+                "count" to counts.getValue(it),
+            )
+        }
+        val body: Map<String, Any> = mapOf(
+            "sdkVersion" to SyncDefaults.SDK_VERSION,
+            "provider" to healthProvider.providerId,
+            "events" to events,
+        )
+        sendSyncLog(logsEndpoint, body)
     }
 }
