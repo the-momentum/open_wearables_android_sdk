@@ -16,6 +16,8 @@ object SyncDefaults {
     const val CHUNK_SIZE = 2000
     /** Smaller pages in WorkManager / OEM background windows. */
     const val BACKGROUND_CHUNK_SIZE = 100
+    /** Samsung workouts per page: each carries its route and per-second log. */
+    const val SAMSUNG_WORKOUTS_PER_PAGE = 5
     /**
      * Wait before the next Health Connect read after a rate-limit.
      * An immediate retry spends the replenishing quota on the same queries.
