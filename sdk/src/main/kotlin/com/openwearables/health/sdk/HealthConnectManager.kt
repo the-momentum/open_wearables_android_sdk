@@ -59,6 +59,9 @@ class HealthConnectManager(
     @Volatile
     private var workoutMetricsPausedUntilMs: Long = 0L
 
+    /** Average samples per record on each series type's last page, which sizes its next page. */
+    private val samplesPerRecord = java.util.concurrent.ConcurrentHashMap<String, Double>()
+
     /**
      * Tolerance for future clock skew when validating provider timestamps (see #25).
      * Public var so hosts can tighten/loosen it; applied in [readRecordType], [readWorkouts] and [readSleep].
@@ -770,32 +773,59 @@ class HealthConnectManager(
                 TimeRangeFilter.before(Instant.now())
         }
 
+        // For a series type `limit` counts samples: the page asks for as many records as fit.
+        val series = T::class in seriesRecordTypes
+        val pageSize = if (series) {
+            SamplePage.pageSize(limit, samplesPerRecord[typeId] ?: SamplePage.INITIAL_SAMPLES_PER_RECORD)
+        } else limit
+
         val request = ReadRecordsRequest(
             recordType = T::class,
             timeRangeFilter = timeFilter,
             ascendingOrder = ascending,
-            pageSize = limit
+            pageSize = pageSize
         )
 
         val response = client.readRecords(request)
         if (response.records.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
+        val fullPage = response.records.size >= pageSize
 
         val (plausibleRecords, rejectedCount) = filterRecordsWithImplausibleTimestamps(typeId, response.records)
         if (plausibleRecords.isEmpty()) return ProviderReadResult(UnifiedHealthData(), null, null)
 
-        logger("Read ${plausibleRecords.size} ${T::class.simpleName} records${if (!ascending) " (newest first)" else ""}")
-        val result = convert(plausibleRecords)
+        var records = plausibleRecords
+        if (series) {
+            val counts = plausibleRecords.map { maxOf(1, sampleCount(it)) }
+            samplesPerRecord[typeId] = counts.sum().toDouble() / counts.size
+            records = plausibleRecords.take(SamplePage.recordsWithin(counts, limit))
+        }
+        val truncated = records.size < plausibleRecords.size
 
-        val minTs = if (!ascending && plausibleRecords.isNotEmpty()) {
+        logger("Read ${records.size} ${T::class.simpleName} records${if (!ascending) " (newest first)" else ""}${if (truncated) ", ${plausibleRecords.size - records.size} left for the next page" else ""}")
+        val result = convert(records)
+
+        val minTs = if (!ascending && records.isNotEmpty()) {
             // Use startTime (minus 1ms) rather than endTime so the next
             // descending page's `before(cursor)` strictly excludes this
             // record. HC's before() filter tests against startTime, so a
             // SeriesRecord like PowerRecord with [start, end] gets re-included
             // when cursor = end and start < end.
-            getRecordStartMillis(plausibleRecords.last())?.minus(1)
+            getRecordStartMillis(records.last())?.minus(1)
         } else null
 
-        return ProviderReadResult(result.data, result.maxTimestamp, minTs)
+        return ProviderReadResult(result.data, result.maxTimestamp, minTs, hasMore = fullPage || truncated)
+    }
+
+    private val seriesRecordTypes: Set<KClass<out Record>> = setOf(
+        HeartRateRecord::class, PowerRecord::class, SpeedRecord::class, CyclingPedalingCadenceRecord::class,
+    )
+
+    private fun sampleCount(record: Record): Int = when (record) {
+        is HeartRateRecord -> record.samples.size
+        is PowerRecord -> record.samples.size
+        is SpeedRecord -> record.samples.size
+        is CyclingPedalingCadenceRecord -> record.samples.size
+        else -> 1
     }
 
     private fun getRecordStartMillis(record: Record): Long? = when (record) {

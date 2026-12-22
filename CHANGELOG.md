@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+* **Health Connect series pages capped by samples** (#57): heart rate, power, speed and cycling cadence records hold many samples each, and each sample is uploaded as its own record. A page of these types was 2,000 records, so a full export of 300-sample heart-rate records built a 600,000-sample round and ran out of memory on every retry. Their page limit now counts samples: a page asks for as many records as the type's last page suggests will fit, keeps records until the limit is reached (at least one), and the rest follows in the next round. Change-feed reads (`getChanges`) are not capped this way yet.
+
 ## 0.14.0
 
 * **Samsung Health deletions** (#68): the same day resend for Samsung Health. A `DELETE` change from `readChanges` carries the data point uid, which is saved before the change cursor moves and matched to its day. Covered: heart rate, blood oxygen, blood glucose, blood pressure, body temperature, floors climbed and body composition. Steps and active calories are hourly aggregates without uids and are not covered. A resent heart-rate day also carries the blood-pressure pulse samples of that day, so they are not lost; the pulse sample of a deleted blood-pressure reading stays on the server.

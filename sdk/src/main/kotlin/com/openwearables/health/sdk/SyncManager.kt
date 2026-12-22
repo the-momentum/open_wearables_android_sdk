@@ -758,7 +758,7 @@ class SyncManager(
         }
 
         val reachedFloor = floor != null && result.minTimestamp != null && result.minTimestamp <= floor
-        val isLastChunk = result.exhaustive || result.data.totalCount < limit || reachedFloor
+        val isLastChunk = reachedFloor || (!result.hasMore && (result.exhaustive || result.data.totalCount < limit))
 
         val data = if (reachedFloor && floorIso != null) result.data.filterSince(floorIso) else result.data
 
@@ -826,7 +826,7 @@ class SyncManager(
                 return FetchResult(type = type, quotaExceeded = true)
             }
             val count = result.data.totalCount
-            val isLastChunk = count < limit
+            val isLastChunk = !result.hasMore && count < limit
             if (result.data.isEmpty) {
                 logger("  $type: catch-up empty")
                 return FetchResult(type = type, nextChangeToken = realToken, isDone = true)
@@ -884,7 +884,7 @@ class SyncManager(
         }
 
         val count = result.data.totalCount
-        val isLastChunk = result.exhaustive || count < limit
+        val isLastChunk = !result.hasMore && (result.exhaustive || count < limit)
 
         logger("  $type: $count samples")
 

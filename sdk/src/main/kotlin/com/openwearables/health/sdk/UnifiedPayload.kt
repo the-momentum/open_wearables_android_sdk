@@ -176,6 +176,8 @@ data class ProviderReadResult(
      * The sync loop must not ask for the next page from the newest timestamp.
      */
     val exhaustive: Boolean = false,
+    /** More records follow this page, even if it holds fewer items than the limit. */
+    val hasMore: Boolean = false,
 )
 
 // ---------------------------------------------------------------------------
