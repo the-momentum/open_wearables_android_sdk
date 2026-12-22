@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* **Samsung water, body temperature, floors and blood pressure pulse** (#63): these were read under field names Samsung Health Data SDK 1.0.0 doesn't have (`VOLUME`, `TEMPERATURE`, `FLOORS`, `PULSE`), so no water, body temperature or floors records were ever uploaded, and blood pressure went out without its pulse. They are now read as `AMOUNT`, `BODY_TEMPERATURE`, `FLOOR` and `PULSE_RATE` through typed field access, so a wrong name fails the build. Records already skipped need a full re-export to reach the server, since the sync cursor moved past them.
+* **Samsung workout route and samples** (#46): each workout now carries its GPS `route` and the heart rate, cadence, speed and power `samples` from the session's exercise log. Both were dropped because list fields of a session were skipped. A Samsung workout page now holds at most 5 workouts, so a full export of long workouts with per-second logs stays small.
+
 ## 0.14.0
 
 * **Samsung Health deletions** (#68): the same day resend for Samsung Health. A `DELETE` change from `readChanges` carries the data point uid, which is saved before the change cursor moves and matched to its day. Covered: heart rate, blood oxygen, blood glucose, blood pressure, body temperature, floors climbed and body composition. Steps and active calories are hourly aggregates without uids and are not covered. A resent heart-rate day also carries the blood-pressure pulse samples of that day, so they are not lost; the pulse sample of a deleted blood-pressure reading stays on the server.

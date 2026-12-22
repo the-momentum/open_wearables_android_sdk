@@ -882,22 +882,22 @@ class SamsungHealthManager(
                 (raw.fields["DIASTOLIC"] as? Number)?.let {
                     results.add(UnifiedRecord("${raw.uid}-dia", "BLOOD_PRESSURE_DIASTOLIC", startDate, endDate, zoneOffset, source, it.toDouble(), "mmHg", raw.uid, null))
                 }
-                (raw.fields["PULSE"] as? Number)?.let {
+                (raw.fields["PULSE_RATE"] as? Number)?.let {
                     results.add(UnifiedRecord("${raw.uid}-pulse", "HEART_RATE", startDate, endDate, zoneOffset, source, it.toDouble(), "bpm", raw.uid, null))
                 }
                 results.ifEmpty { null }
             }
             "bodyTemperature" -> {
-                val temp = (raw.fields["TEMPERATURE"] as? Number)?.toDouble() ?: return null
+                val temp = (raw.fields["BODY_TEMPERATURE"] as? Number)?.toDouble() ?: return null
                 listOf(UnifiedRecord(raw.uid, "BODY_TEMPERATURE", startDate, endDate, zoneOffset, source, temp, "°C", null, null))
             }
             "flightsClimbed" -> {
-                val floors = (raw.fields["FLOORS"] as? Number)?.toDouble() ?: return null
+                val floors = (raw.fields["FLOOR"] as? Number)?.toDouble() ?: return null
                 listOf(UnifiedRecord(raw.uid, "FLOORS_CLIMBED", startDate, endDate, zoneOffset, source, floors, "count", null, null))
             }
             "bodyMass", "bodyFatPercentage", "leanBodyMass", "height", "bmi" -> convertBodyComposition(raw, source, startDate, endDate, zoneOffset)
             "water" -> {
-                val vol = (raw.fields["VOLUME"] as? Number)?.toDouble() ?: return null
+                val vol = (raw.fields["AMOUNT"] as? Number)?.toDouble() ?: return null
                 listOf(UnifiedRecord(raw.uid, "HYDRATION", startDate, endDate, zoneOffset, source, vol, "mL", null, null))
             }
             in NutritionPayload.trackedTypeIds -> NutritionPayload.fromSamsungFields(
@@ -1394,7 +1394,6 @@ class SamsungHealthManager(
     private fun extractHeartRateFields(dp: HealthDataPoint): Map<String, Any?> {
         val fields = mutableMapOf<String, Any?>()
         getFieldValue<Float>(DataTypes.HEART_RATE, "HEART_RATE", dp)?.let { fields["HEART_RATE"] = it }
-        getFieldValue<Any>(DataTypes.HEART_RATE, "HEART_RATE_STATUS", dp)?.let { fields["HEART_RATE_STATUS"] = if (it is Enum<*>) it.name else it.toString() }
         return fields
     }
 
@@ -1429,19 +1428,19 @@ class SamsungHealthManager(
         val fields = mutableMapOf<String, Any?>()
         getFieldValue<Float>(DataTypes.BLOOD_PRESSURE, "SYSTOLIC", dp)?.let { fields["SYSTOLIC"] = it }
         getFieldValue<Float>(DataTypes.BLOOD_PRESSURE, "DIASTOLIC", dp)?.let { fields["DIASTOLIC"] = it }
-        getFieldValue<Float>(DataTypes.BLOOD_PRESSURE, "PULSE", dp)?.let { fields["PULSE"] = it }
+        dp.getValue(DataType.BloodPressureType.PULSE_RATE)?.let { fields["PULSE_RATE"] = it }
         return fields
     }
 
     private fun extractBodyTemperatureFields(dp: HealthDataPoint): Map<String, Any?> {
         val fields = mutableMapOf<String, Any?>()
-        getFieldValue<Float>(DataTypes.BODY_TEMPERATURE, "TEMPERATURE", dp)?.let { fields["TEMPERATURE"] = it }
+        dp.getValue(DataType.BodyTemperatureType.BODY_TEMPERATURE)?.let { fields["BODY_TEMPERATURE"] = it }
         return fields
     }
 
     private fun extractFloorsClimbedFields(dp: HealthDataPoint): Map<String, Any?> {
         val fields = mutableMapOf<String, Any?>()
-        getFieldValue<Int>(DataTypes.FLOORS_CLIMBED, "FLOORS", dp)?.let { fields["FLOORS"] = it }
+        dp.getValue(DataType.FloorsClimbedType.FLOOR)?.let { fields["FLOOR"] = it }
         return fields
     }
 
@@ -1477,7 +1476,7 @@ class SamsungHealthManager(
 
     private fun extractWaterIntakeFields(dp: HealthDataPoint): Map<String, Any?> {
         val fields = mutableMapOf<String, Any?>()
-        getFieldValue<Float>(DataTypes.WATER_INTAKE, "VOLUME", dp)?.let { fields["VOLUME"] = it }
+        dp.getValue(DataType.WaterIntakeType.AMOUNT)?.let { fields["AMOUNT"] = it }
         return fields
     }
 
@@ -1499,8 +1498,6 @@ class SamsungHealthManager(
     @Suppress("UNCHECKED_CAST")
     private fun extractSleepFields(dp: HealthDataPoint): Map<String, Any?> {
         val fields = mutableMapOf<String, Any?>()
-        getFieldValue<Any>(DataTypes.SLEEP, "STAGE", dp)?.let { fields["STAGE"] = if (it is Enum<*>) it.name else it.toString() }
-        getFieldValue<Float>(DataTypes.SLEEP, "EFFICIENCY", dp)?.let { fields["EFFICIENCY"] = it }
         getFieldValue<Int>(DataTypes.SLEEP, "SLEEP_SCORE", dp)?.let { fields["SLEEP_SCORE"] = it }
         getFieldValue<List<*>>(DataTypes.SLEEP, "SESSIONS", dp)?.let { sessions ->
             fields["SESSIONS"] = sessions.mapNotNull { extractSleepSessionFields(it) }
@@ -1529,6 +1526,8 @@ class SamsungHealthManager(
                             is Enum<*> -> data[key] = value.name
                             is java.time.Instant -> data[key] = value.toEpochMilli()
                             is java.time.Duration -> data[key] = value.toMillis()
+                            // An exercise session's route (ExerciseLocation) and log (ExerciseLog).
+                            is List<*> -> value.mapNotNull { extractObjectFields(it) }.ifEmpty { null }?.let { data[key] = it }
                         }
                     } catch (_: Exception) {}
                 }
