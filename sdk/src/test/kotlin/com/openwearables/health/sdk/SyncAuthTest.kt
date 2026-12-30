@@ -6,9 +6,9 @@ import kotlin.test.assertEquals
 class SyncAuthTest {
 
     @Test
-    fun disconnectUrlUsesProviderInPath() {
+    fun disconnectUrlMapsHealthConnectAndPreservesSamsung() {
         assertEquals(
-            "https://api.example.com/api/v1/users/u1/connections/google",
+            "https://api.example.com/api/v1/users/u1/connections/health_connect",
             SyncAuth.disconnectUrl("https://api.example.com/api/v1", "u1", "google"),
         )
         assertEquals(
