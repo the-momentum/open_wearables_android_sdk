@@ -12,7 +12,6 @@ dependencyResolutionManagement {
         mavenLocal {
             content {
                 includeGroup("com.openwearables.health")
-                includeGroup("com.samsung.android.health")
             }
         }
         google()

@@ -121,6 +121,7 @@ class SamsungHealthManager(
     override fun getTrackedTypes(): Set<String> = trackedTypeIds
 
     override fun isAvailable(): Boolean {
+        if (!SamsungHealthSdk.isPresent) return false
         return try {
             val packageInfo = context.packageManager.getPackageInfo(SAMSUNG_HEALTH_PACKAGE, 0)
             @Suppress("DEPRECATION")
@@ -138,6 +139,9 @@ class SamsungHealthManager(
      * Returns detailed availability info with error reporting via [Outcome].
      */
     fun isAvailableDetailed(): Outcome<Boolean> {
+        if (!SamsungHealthSdk.isPresent) {
+            return Outcome.Error(IllegalStateException(SamsungHealthSdk.MISSING_MESSAGE), "Samsung Health Data SDK not found")
+        }
         return try {
             val packageInfo = context.packageManager.getPackageInfo(SAMSUNG_HEALTH_PACKAGE, 0)
             @Suppress("DEPRECATION")
@@ -172,6 +176,10 @@ class SamsungHealthManager(
         } catch (e: Exception) {
             logger("Failed to connect to Samsung Health: ${e.message}")
             false
+        } catch (e: LinkageError) {
+            // The app's Samsung Health Data SDK does not match the API this SDK was built against.
+            logger("Failed to connect to Samsung Health: ${e.javaClass.simpleName}: ${e.message}")
+            false
         }
     }
 
@@ -183,7 +191,7 @@ class SamsungHealthManager(
     override fun supportsChangeTracking(): Boolean = true
 
     override fun canTrackChanges(typeId: String): Boolean =
-        mapToDataType(typeId) is DataType.ChangeReadable<*>
+        changeReadable(typeId) != null
 
     override suspend fun mintChangeToken(typeId: String): String? {
         if (!canTrackChanges(typeId)) return null
@@ -198,7 +206,7 @@ class SamsungHealthManager(
      */
     override suspend fun readChanges(typeId: String, token: String): ChangeReadResult =
         withContext(dispatchers.io) {
-            val readable = mapToDataType(typeId) as? DataType.ChangeReadable<*>
+            val readable = changeReadable(typeId)
                 ?: return@withContext ChangeReadResult.unavailable()
             val cursor = parseSamsungChangeCursor(token)
                 ?: return@withContext ChangeReadResult.expired()
@@ -293,7 +301,7 @@ class SamsungHealthManager(
         endMs: Long,
         onPage: (UnifiedHealthData) -> Unit,
     ): Boolean = withContext(dispatchers.io) {
-        val readable = mapToDataType(typeId) as? DataType.Readable<*, *> ?: return@withContext false
+        val readable = readable(typeId) ?: return@withContext false
         if (healthDataStore == null) connect()
         val store = healthDataStore ?: return@withContext false
         try {
@@ -322,7 +330,7 @@ class SamsungHealthManager(
 
     /** Reads `[cursor start, now)`: a superset of what the sync has not seen yet is safe for the day check. */
     override suspend fun changesSince(typeId: String, token: String): DeletionChanges? = withContext(dispatchers.io) {
-        val readable = mapToDataType(typeId) as? DataType.ChangeReadable<*> ?: return@withContext null
+        val readable = changeReadable(typeId) ?: return@withContext null
         val cursor = parseSamsungChangeCursor(token) ?: return@withContext null
         if (healthDataStore == null) connect()
         val store = healthDataStore ?: return@withContext null
@@ -559,13 +567,16 @@ class SamsungHealthManager(
         val aggregateOpName: String
     )
 
-    private fun getAggregateConfig(typeId: String): AggregateConfig? = when (typeId) {
-        "steps" -> AggregateConfig(DataTypes.STEPS, "TOTAL", "TOTAL")
-        // fieldName is the local map key convertRecords reads. The Samsung
-        // operation is active calories. TOTAL_CALORIES is not an ActivitySummary
-        // operation, so the old lookup missed and a fallback uploaded distance as kcal.
-        "activeEnergy" -> AggregateConfig(DataTypes.ACTIVITY_SUMMARY, "TOTAL_CALORIES", "TOTAL_ACTIVE_CALORIES_BURNED")
-        else -> null
+    private fun getAggregateConfig(typeId: String): AggregateConfig? {
+        if (!SamsungHealthSdk.isPresent) return null
+        return when (typeId) {
+            "steps" -> AggregateConfig(DataTypes.STEPS, "TOTAL", "TOTAL")
+            // fieldName is the local map key convertRecords reads. The Samsung
+            // operation is active calories. TOTAL_CALORIES is not an ActivitySummary
+            // operation, so the old lookup missed and a fallback uploaded distance as kcal.
+            "activeEnergy" -> AggregateConfig(DataTypes.ACTIVITY_SUMMARY, "TOTAL_CALORIES", "TOTAL_ACTIVE_CALORIES_BURNED")
+            else -> null
+        }
     }
 
     @Suppress("UNCHECKED_CAST")
@@ -1160,7 +1171,16 @@ class SamsungHealthManager(
     // Samsung SDK internals
     // -----------------------------------------------------------------------
 
+    // ART resolves the class of an `is` / `as?` check even for null, so these check for the SDK first.
+    private fun changeReadable(typeId: String): DataType.ChangeReadable<*>? =
+        if (SamsungHealthSdk.isPresent) mapToDataType(typeId) as? DataType.ChangeReadable<*> else null
+
+    private fun readable(typeId: String): DataType.Readable<*, *>? =
+        if (SamsungHealthSdk.isPresent) mapToDataType(typeId) as? DataType.Readable<*, *> else null
+
+    /** Null without the Samsung Health Data SDK: touching [DataTypes] would throw NoClassDefFoundError. */
     private fun mapToDataType(typeId: String): DataType? {
+        if (!SamsungHealthSdk.isPresent) return null
         if (NutritionPayload.isTrackedType(typeId)) return DataTypes.NUTRITION
         return try {
             when (typeId) {
