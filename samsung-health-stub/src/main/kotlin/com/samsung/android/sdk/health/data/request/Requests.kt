@@ -8,6 +8,10 @@ import java.time.LocalDateTime
 abstract class DataType {
     abstract val name: String
 
+    interface Readable<T : DataPoint, S : ReadDataRequest.Builder<T>> {
+        val readDataRequestBuilder: S
+    }
+
     interface ChangeReadable<T : DataPoint> {
         val changedDataRequestBuilder: ChangedDataRequest.BasicBuilder<T>
     }
@@ -64,7 +68,18 @@ class LocalTimeFilter private constructor() {
     }
 }
 
-class ReadDataRequest<T : DataPoint> private constructor()
+class ReadDataRequest<T : DataPoint> private constructor() {
+    interface Builder<T : DataPoint> {
+        fun build(): ReadDataRequest<T>
+    }
+
+    class DualTimeBuilder<T : DataPoint> private constructor() : Builder<T> {
+        fun setPageSize(pageSize: Int): DualTimeBuilder<T> = stub()
+        fun setPageToken(pageToken: String?): DualTimeBuilder<T> = stub()
+        fun setInstantTimeFilter(instantTimeFilter: InstantTimeFilter): DualTimeBuilder<T> = stub()
+        override fun build(): ReadDataRequest<T> = stub()
+    }
+}
 
 class AggregateRequest<T : Any> private constructor()
 

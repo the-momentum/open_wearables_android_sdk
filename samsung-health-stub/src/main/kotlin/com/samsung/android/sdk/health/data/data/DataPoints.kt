@@ -28,6 +28,7 @@ enum class ChangeType { UPSERT, DELETE }
 class Change<T : DataPoint?> private constructor() : Parcelable {
     val changeType: ChangeType get() = stub()
     val upsertDataPoint: T get() = stub()
+    val deleteDataUid: String? get() = stub()
     override fun describeContents(): Int = stub()
     override fun writeToParcel(dest: Parcel, flags: Int): Unit = stub()
 }
