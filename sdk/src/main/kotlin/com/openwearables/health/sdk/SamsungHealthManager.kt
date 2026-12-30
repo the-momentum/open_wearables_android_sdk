@@ -191,7 +191,7 @@ class SamsungHealthManager(
     override fun supportsChangeTracking(): Boolean = true
 
     override fun canTrackChanges(typeId: String): Boolean =
-        mapToDataType(typeId) is DataType.ChangeReadable<*>
+        changeReadable(typeId) != null
 
     override suspend fun mintChangeToken(typeId: String): String? {
         if (!canTrackChanges(typeId)) return null
@@ -206,7 +206,7 @@ class SamsungHealthManager(
      */
     override suspend fun readChanges(typeId: String, token: String): ChangeReadResult =
         withContext(dispatchers.io) {
-            val readable = mapToDataType(typeId) as? DataType.ChangeReadable<*>
+            val readable = changeReadable(typeId)
                 ?: return@withContext ChangeReadResult.unavailable()
             val cursor = parseSamsungChangeCursor(token)
                 ?: return@withContext ChangeReadResult.expired()
@@ -301,7 +301,7 @@ class SamsungHealthManager(
         endMs: Long,
         onPage: (UnifiedHealthData) -> Unit,
     ): Boolean = withContext(dispatchers.io) {
-        val readable = mapToDataType(typeId) as? DataType.Readable<*, *> ?: return@withContext false
+        val readable = readable(typeId) ?: return@withContext false
         if (healthDataStore == null) connect()
         val store = healthDataStore ?: return@withContext false
         try {
@@ -330,7 +330,7 @@ class SamsungHealthManager(
 
     /** Reads `[cursor start, now)`: a superset of what the sync has not seen yet is safe for the day check. */
     override suspend fun changesSince(typeId: String, token: String): DeletionChanges? = withContext(dispatchers.io) {
-        val readable = mapToDataType(typeId) as? DataType.ChangeReadable<*> ?: return@withContext null
+        val readable = changeReadable(typeId) ?: return@withContext null
         val cursor = parseSamsungChangeCursor(token) ?: return@withContext null
         if (healthDataStore == null) connect()
         val store = healthDataStore ?: return@withContext null
@@ -1170,6 +1170,13 @@ class SamsungHealthManager(
     // -----------------------------------------------------------------------
     // Samsung SDK internals
     // -----------------------------------------------------------------------
+
+    // ART resolves the class of an `is` / `as?` check even for null, so these check for the SDK first.
+    private fun changeReadable(typeId: String): DataType.ChangeReadable<*>? =
+        if (SamsungHealthSdk.isPresent) mapToDataType(typeId) as? DataType.ChangeReadable<*> else null
+
+    private fun readable(typeId: String): DataType.Readable<*, *>? =
+        if (SamsungHealthSdk.isPresent) mapToDataType(typeId) as? DataType.Readable<*, *> else null
 
     /** Null without the Samsung Health Data SDK: touching [DataTypes] would throw NoClassDefFoundError. */
     private fun mapToDataType(typeId: String): DataType? {
