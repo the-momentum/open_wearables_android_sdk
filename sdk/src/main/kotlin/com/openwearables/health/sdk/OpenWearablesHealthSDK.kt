@@ -348,6 +348,7 @@ class OpenWearablesHealthSDK private constructor(
         sm.stopBackgroundSync()
         sm.resetAnchors()
         sm.clearSyncSession()
+        sm.clearDeletionIndex()
         activeProvider?.disconnect()
         secureStorage.clearAll()
         activeProvider = null

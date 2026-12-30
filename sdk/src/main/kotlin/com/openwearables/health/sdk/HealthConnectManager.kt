@@ -519,14 +519,14 @@ class HealthConnectManager(
             try {
                 var current = token
                 var upserts = mutableListOf<Record>()
-                var deleted = 0
+                val deleted = mutableListOf<String>()
                 var hasMore: Boolean
                 do {
                     val response = hcClient.getChanges(current)
                     for (change in response.changes) {
                         when (change) {
                             is UpsertionChange -> upserts.add(change.record)
-                            is DeletionChange -> deleted++
+                            is DeletionChange -> deleted.add(change.recordId)
                         }
                     }
                     current = response.nextChangesToken
@@ -537,7 +537,8 @@ class HealthConnectManager(
                     return@withContext ChangeReadResult(
                         nextToken = current,
                         hasMore = hasMore,
-                        deletedCount = deleted,
+                        deletedCount = deleted.size,
+                        deletedIds = deleted,
                     )
                 }
 
@@ -547,7 +548,8 @@ class HealthConnectManager(
                     nextToken = current,
                     hasMore = hasMore,
                     upsertCount = upserts.size,
-                    deletedCount = deleted,
+                    deletedCount = deleted.size,
+                    deletedIds = deleted,
                 )
             } catch (e: SecurityException) {
                 logger("  $typeId: missing permission, skipping changes")
@@ -561,6 +563,119 @@ class HealthConnectManager(
                 ChangeReadResult.unavailable()
             }
         }
+
+    /** Series types only: the backend removes food and water by id, shares POWER and maps no TOTAL_CALORIES_BURNED. */
+    override fun deletionReplaceTypes(typeId: String): List<String> = when (typeId) {
+        "steps" -> listOf("STEP_COUNT")
+        "heartRate" -> listOf("HEART_RATE")
+        "restingHeartRate" -> listOf("RESTING_HEART_RATE")
+        "heartRateVariabilitySDNN" -> listOf("HEART_RATE_VARIABILITY")
+        "oxygenSaturation" -> listOf("OXYGEN_SATURATION")
+        "bloodPressure", "bloodPressureSystolic", "bloodPressureDiastolic" ->
+            listOf("BLOOD_PRESSURE_SYSTOLIC", "BLOOD_PRESSURE_DIASTOLIC")
+        "bloodGlucose" -> listOf("BLOOD_GLUCOSE")
+        "activeEnergy" -> listOf("ACTIVE_CALORIES_BURNED")
+        "basalEnergy" -> listOf("BASAL_METABOLIC_RATE")
+        "bodyTemperature" -> listOf("BODY_TEMPERATURE")
+        "bodyMass" -> listOf("WEIGHT")
+        "height" -> listOf("HEIGHT")
+        "bodyFatPercentage" -> listOf("BODY_FAT")
+        "leanBodyMass" -> listOf("LEAN_BODY_MASS")
+        "flightsClimbed" -> listOf("FLOORS_CLIMBED")
+        "distanceWalkingRunning", "distanceCycling" -> listOf("DISTANCE")
+        "vo2Max" -> listOf("VO2_MAX")
+        "respiratoryRate" -> listOf("RESPIRATORY_RATE")
+        "speed", "cyclingSpeed", "runningSpeed" -> listOf("SPEED")
+        "cyclingPedalingCadence", "cyclingCadence" -> listOf("CYCLING_PEDALING_CADENCE")
+        "basalBodyTemperature" -> listOf("BASAL_BODY_TEMPERATURE")
+        else -> emptyList()
+    }
+
+    override suspend fun readDeletionWindow(
+        typeId: String,
+        startMs: Long,
+        endMs: Long,
+        onPage: (UnifiedHealthData) -> Unit,
+    ): Boolean = withContext(dispatchers.io) {
+        if (client == null) withContext(dispatchers.main) { connect() }
+        val hcClient = client ?: return@withContext false
+        @Suppress("UNCHECKED_CAST")
+        val recordClass = mapToRecordClass(typeId) as? KClass<Record> ?: return@withContext false
+        try {
+            val readableSince = deletionReadableSinceMs()
+            if (readableSince != null && startMs < readableSince) {
+                logger("  $typeId: deletion read before the readable history refused")
+                return@withContext false
+            }
+            var pageToken: String? = null
+            do {
+                val response = hcClient.readRecords(
+                    ReadRecordsRequest(
+                        recordType = recordClass,
+                        timeRangeFilter = TimeRangeFilter.between(Instant.ofEpochMilli(startMs), Instant.ofEpochMilli(endMs)),
+                        pageSize = DELETION_READ_PAGE_SIZE,
+                        pageToken = pageToken,
+                    )
+                )
+                if (response.records.isNotEmpty()) onPage(convertChangeRecords(hcClient, typeId, response.records).data)
+                pageToken = response.pageToken
+            } while (pageToken != null)
+            true
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isHealthConnectQuotaExceeded(e)) SyncManager.quotaBackoffPending.set(true)
+            logger("  $typeId: deletion read failed: ${e.javaClass.simpleName}: ${e.message}")
+            false
+        }
+    }
+
+    /**
+     * Without the history permission Health Connect leaves out records older than 30 days before the first grant
+     * and gives no way to read that date, so the last 30 days are the readable part.
+     */
+    override suspend fun deletionReadableSinceMs(): Long? = withContext(dispatchers.io) {
+        if (client == null) withContext(dispatchers.main) { connect() }
+        val granted = try {
+            client?.permissionController?.getGrantedPermissions().orEmpty()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            logger("Health Connect history permission check failed: ${e.message}")
+            emptySet()
+        }
+        if (HealthConnectPermissionPolicy.HISTORY in granted) null else System.currentTimeMillis() - HISTORY_LIMIT_MS
+    }
+
+    override suspend fun changesSince(typeId: String, token: String): DeletionChanges? = withContext(dispatchers.io) {
+        if (client == null) withContext(dispatchers.main) { connect() }
+        val hcClient = client ?: return@withContext null
+        try {
+            val added = HashSet<String>()
+            val deleted = ArrayList<String>()
+            var current = token
+            var pages = 0
+            do {
+                if (++pages > DELETION_CHANGE_PAGES) return@withContext null
+                val response = hcClient.getChanges(current)
+                if (response.changesTokenExpired) return@withContext null
+                for (change in response.changes) {
+                    when (change) {
+                        is UpsertionChange -> added.add(change.record.metadata.id)
+                        is DeletionChange -> deleted.add(change.recordId)
+                    }
+                }
+                current = response.nextChangesToken
+            } while (response.hasMore)
+            DeletionChanges(added, deleted)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            if (isHealthConnectQuotaExceeded(e)) SyncManager.quotaBackoffPending.set(true)
+            logger("  $typeId: changes since sync failed: ${e.javaClass.simpleName}: ${e.message}")
+            null
+        }
+    }
 
     private fun isChangesTokenExpired(error: Throwable): Boolean {
         var e: Throwable? = error
@@ -1808,5 +1923,11 @@ class HealthConnectManager(
 
         /** Caps per-session side-queries so one workout page cannot exhaust the quota. */
         private const val WORKOUT_SIDE_QUERIES_PER_PAGE = 24
+
+        private const val DELETION_READ_PAGE_SIZE = 5000
+        private const val HISTORY_LIMIT_MS = 30 * 86_400_000L
+
+        /** A day check that needs more change pages than this is resent instead. */
+        private const val DELETION_CHANGE_PAGES = 20
     }
 }
