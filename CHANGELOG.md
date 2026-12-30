@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+* **Samsung water, body temperature, floors and blood pressure pulse** (#63): these were read under field names Samsung Health Data SDK 1.0.0 doesn't have (`VOLUME`, `TEMPERATURE`, `FLOORS`, `PULSE`), so no water, body temperature or floors records were ever uploaded, and blood pressure went out without its pulse. They are now read as `AMOUNT`, `BODY_TEMPERATURE`, `FLOOR` and `PULSE_RATE` through typed field access, so a wrong name fails the build. Records already skipped need a full re-export to reach the server, since the sync cursor moved past them.
+* **Samsung workout route and samples** (#46): each workout now carries its GPS `route` and the heart rate, cadence, speed and power `samples` from the session's exercise log. Both were dropped because list fields of a session were skipped. A Samsung workout page now holds at most 5 workouts, so a full export of long workouts with per-second logs stays small.
+
 ## 0.14.0
 
 * **New Health Connect permissions in the SDK manifest**: `READ_NUTRITION`, `READ_MENSTRUATION`, `READ_INTERMENSTRUAL_BLEEDING`, `READ_CERVICAL_MUCUS`, `READ_OVULATION_TEST`, `READ_SEXUAL_ACTIVITY` and `READ_BASAL_BODY_TEMPERATURE`, for the nutrition and women's health types below. Manifest merging adds them to your app. **Migration:** before the next Google Play release, add the ones your app uses to the Play Console health apps declaration, and remove the others in your own manifest, for example `<uses-permission android:name="android.permission.health.READ_SEXUAL_ACTIVITY" tools:node="remove" />`.

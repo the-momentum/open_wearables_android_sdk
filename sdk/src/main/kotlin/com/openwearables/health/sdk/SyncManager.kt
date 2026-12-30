@@ -709,10 +709,16 @@ class SyncManager(
         changeTokens: Map<String, String?>,
         perTypeLimit: Int,
     ): List<FetchResult> {
-        suspend fun fetch(type: String): FetchResult = if (fullExport) {
-            fetchOneChunkNewestFirst(type, olderThanCursors[type], perTypeLimit)
-        } else {
-            fetchOneChunkIncremental(type, anchorCursors[type], changeTokens[type], perTypeLimit)
+        suspend fun fetch(type: String): FetchResult {
+            // A Samsung workout carries its route and per-second log, thousands of samples each.
+            val limit = if (type == "workout" && healthProvider.providerId == ProviderIds.SAMSUNG) {
+                minOf(perTypeLimit, SyncDefaults.SAMSUNG_WORKOUTS_PER_PAGE)
+            } else perTypeLimit
+            return if (fullExport) {
+                fetchOneChunkNewestFirst(type, olderThanCursors[type], limit)
+            } else {
+                fetchOneChunkIncremental(type, anchorCursors[type], changeTokens[type], limit)
+            }
         }
 
         if (!healthProvider.supportsParallelReads() || types.size <= 1) {
