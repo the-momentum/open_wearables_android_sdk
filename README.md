@@ -53,33 +53,33 @@ Native Android SDK for reading and syncing health data from **Samsung Health** a
 
 ## Installation
 
-### Step 1: Clone and publish to Maven Local
+The SDK is published on [JitPack](https://jitpack.io/#the-momentum/open_wearables_android_sdk).
 
-```bash
-git clone https://github.com/the-momentum/open_wearables_android_sdk.git
-cd open_wearables_android_sdk
-./gradlew :sdk:publishReleasePublicationToMavenLocal
+### Step 1: Add the JitPack repository
+
+In your `settings.gradle.kts`:
+
+```kotlin
+dependencyResolutionManagement {
+    repositories {
+        google()
+        mavenCentral()
+        maven { url = uri("https://jitpack.io") }
+    }
+}
 ```
 
-This publishes `com.openwearables.health:sdk:0.1.0` and the Samsung Health SDK to your local Maven repository (`~/.m2/repository/`).
-
-### Step 2: Add dependency
+### Step 2: Add the dependency
 
 In your app's `build.gradle.kts`:
 
 ```kotlin
-repositories {
-    google()
-    mavenCentral()
-    mavenLocal()
-}
-
 dependencies {
-    implementation("com.openwearables.health:sdk:0.1.0")
+    implementation("com.github.the-momentum.open_wearables_android_sdk:sdk:v0.14.0")
 }
 ```
 
-> **Future**: Once published to Maven Central, you won't need `mavenLocal()` - just the dependency line.
+The version is the name of a release tag. See [tags](https://github.com/the-momentum/open_wearables_android_sdk/tags) for the latest one and [CHANGELOG.md](CHANGELOG.md) for what changed.
 
 ### Step 3: Configure AndroidManifest.xml
 
@@ -342,6 +342,8 @@ Data is POSTed to `{host}/api/v1/sdk/users/{userId}/sync` (or `customSyncUrl` if
 ```
 
 The AAR output is at `sdk/build/outputs/aar/sdk-release.aar`.
+
+To use a local build in your app, publish it to Maven Local, add `mavenLocal()` to your app's repositories and depend on `com.openwearables.health:sdk:<version>`, where `<version>` is `publishVersion` from `sdk/build.gradle.kts`.
 
 ---
 
